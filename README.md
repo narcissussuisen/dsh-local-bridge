@@ -6,21 +6,37 @@ This repository contains two things in one clone:
 
 | Path | What it is |
 |---|---|
-| [`bundle/`](bundle/) | The **DSH plugin bundle** — a configuration-only Cordis bundle that registers the local endpoint as an `llm-pi-ai` provider (the part that shows up in DSH's Plugin Manager). |
-| [`bridge/`](bridge/) | The **bridge service** — a standalone, auditable Node.js process that reads WorkBuddy's encrypted login state on your machine and exposes `http://127.0.0.1:8791/v1` (`/healthz`, `/v1/models`, `/v1/chat/completions`). |
+| [`bundle/`](bundle/) | The **DSH plugin bundle**. A Host plugin (`host.js`) keeps DSH's model list in step with the bridge and serves `/local-bridge/*` on the DSH web server; a Client plugin (`client.js`) puts a WorkBuddy credit/quota badge in the composer; `cordis.patch.yml` also registers the local endpoint as an `llm-pi-ai` provider (the bootstrap list). |
+| [`bridge/`](bridge/) | The **bridge service** — a standalone, auditable Node.js process that reads WorkBuddy's encrypted login state on your machine and exposes `http://127.0.0.1:8791/v1` (`/healthz`, `/v1/models`, `/v1/catalog`, `/v1/chat/completions`, `/v1/magpie/quotas`, `/v1/magpie/usage`). |
 
 ```
 DSH  (@deepseek-ai/dsh-llm-pi-ai, api: openai-completions)
         │  http://127.0.0.1:8791/v1        ← configured by bundle/cordis.patch.yml
+        │  GET /v1/catalog (every 60 s)    ← Host plugin: live model list
         ▼
    bridge/wb-bridge.mjs                    ← this repo, run locally, loopback only
         │  decrypt credential (in memory) + auth headers + scrub fingerprints
-        │  + neutral tool names + pass through SSE
+        │  + neutral tool names + pass through SSE + record credit/quota
         ▼
    copilot.tencent.com  (Bearer <your WorkBuddy accessToken>)
         ▲
    WorkBuddy desktop app login state (read-only, never modified)
 ```
+
+What v2 adds:
+
+- **实时模型清单** — the bridge returns the live roster (60 s catalog cache, metadata
+  merged from `/v3/config`), and the Host plugin rewrites the `llm-pi-ai` route through
+  the runtime settings path when it changes. No `refresh-models.mjs --apply` + restart
+  cycle any more; the picker follows the account within a minute.
+- **积分抵扣** — every completed request's `usage.credit` (and the upstream quota
+  window, when present) is recorded into a local ledger: today / 7 days / 30 days / all,
+  per model, plus per-request history. Nothing leaves the machine.
+- **Magpie 风格的额度接口** — `GET /v1/magpie/quotas` speaks Magpie's `{object:"list",
+  data:[…]}` shape, and `GET /v1/magpie/usage?period=1d|7d|30d|all` returns the local
+  totals, so a Magpie quota UI can read this bridge unchanged.
+- **输入框徽章** — 模型名后面跟这个模型自己的计费倍率与今天花掉的积分（切换模型立刻变），
+  发送键旁边另有一个总数徽章（今日积分 + 额度剩余），点开是完整面板。
 
 > Both halves are needed. Installing the bundle alone only teaches DSH *where* to call; the bridge is the process that actually answers. The bridge never edits DSH's config, and the bundle never starts the bridge — that separation keeps the whole thing auditable.
 
@@ -65,7 +81,11 @@ In a DSH session, ask the agent (or use the Plugin Manager tool):
 
 > Install the local plugin bundle at the absolute path `<clone>\bundle` (a directory).
 
-Concretely that is `plugin_manager` with `action: install_bundle` and `target` set to the absolute path of the `bundle/` directory. DSH links the checkout, reads `dsh.bundle.patch`, and applies `bundle/cordis.patch.yml`. Enable the bundle if it comes up disabled. Restart DSH (or reselect the provider in Settings → Models) to pick up the new model list.
+Concretely that is `plugin_manager` with `action: install_bundle` and `target` set to the absolute path of the `bundle/` directory. DSH links the checkout, reads `dsh.bundle.patch`, and applies `bundle/cordis.patch.yml`. Enable the bundle if it comes up disabled.
+
+The bundle now carries **code** (a Host plugin and a Client UI), so a fresh install needs **one DSH restart** (or a profile reload) to load `host.js`; the Client badge appears after a page refresh. Only a configuration-only bundle can be picked up without that restart.
+
+> Replacing an already-installed copy of this bundle: `remove_bundle` then `install_bundle`, then restart DSH once — a running Host module is not swapped in place.
 
 ### Method B — copy the config into your profile manually
 
@@ -103,16 +123,82 @@ The `headers.Authorization` value is a placeholder: `pi-ai` throws `No API key f
 
 ---
 
-## Keep the model list current
+## Live models, credits and quota
 
-The model list in `bundle/cordis.patch.yml` was captured from one WorkBuddy account and is account/time specific. The bridge serves whatever upstream offers (10-minute catalog cache), but it deliberately never edits DSH's config. To refresh the declared list on a new machine:
+The bundle is not a static provider list any more. Three parts cooperate:
 
-```cmd
-node bridge\refresh-models.mjs            :: show the diff, write nothing
-node bridge\refresh-models.mjs --apply    :: write (backup + validate first)
+### 1. Real-time model list (`GET /v1/catalog` → Host plugin → `llm-pi-ai`)
+
+The bridge reads the account's chat roster from `/v3/config` (one call, 60 s cache,
+`?refresh=1` bypasses it) and merges each model's metadata: context window, output cap,
+image support, tool support, the billing multiplier and the default thinking level.
+
+The Host plugin (`bundle/host.js`) polls that catalog every 60 s and, when it differs,
+writes the new list through DSH's **volatile** `llm-pi-ai` settings path. pi-ai
+re-registers the route atomically and the model picker re-reads it — no restart, no
+manual YAML edit. Model entries already curated in DSH keep their hand-written
+`reasoningEfforts`; a model that appears for the first time gets the thinking level
+upstream itself reports.
+
+The Client also asks `/local-bridge/sync` on each 60 s refresh, which is what makes the
+first sync reliable even in a profile where the plugin was activated inside an HMR
+transaction (a config write is refused there; an HTTP request is not).
+
+Manual fallbacks still work: `node bridge\refresh-models.mjs --apply` writes the
+bootstrap list in `bundle/cordis.patch.yml`, and `node bridge\probe-models.mjs` dumps the
+raw upstream catalog.
+
+### 2. Credit accounting (`GET /v1/magpie/usage`)
+
+Every completed chat — streaming or aggregated — carries a terminal `usage` object
+upstream: `credit` (what this request cost), `prompt_tokens` / `completion_tokens`, and
+for some families a `quota` window (`percent` used, `reset_at`). The bridge records them
+into `bridge/usage/`:
+
+```
+usage/days/YYYY-MM-DD.json   per-day aggregate (requests, credits, tokens, per-model)
+usage/recent.jsonl           the newest 500 individual requests
+usage/quota.json             the last observed quota window
 ```
 
-After writing, restart DSH (or reselect the provider) to load the new list. `node bridge\probe-models.mjs` dumps the full upstream catalog. See the "上游模型变了怎么办" section of [`bridge/README.md`](bridge/README.md) for `--prune` / `--restyle` and the safety rails.
+`GET /v1/magpie/usage?period=1d|7d|30d|all` returns totals + per-model + per-day, and
+`GET /v1/magpie/usage/requests?limit=N` returns the recent ledger. `usage/` is git-ignored
+and local only — no message content is stored, just model id, token counts and credits.
+
+### 3. Magpie-shaped quota endpoint (`GET /v1/magpie/quotas`)
+
+`{ object: "list", data: [{ provider: "workbuddy", kind: "subscription", windows: [...],
+credits: {...} }] }` — the same envelope Magpie uses, so an existing Magpie quota UI can
+read this bridge unchanged. WorkBuddy reports only the used share of a metering window,
+so that is what `windows[]` carries (`used`, `remaining`, `resetsAt`, `display`), and the
+local ledger is attached under `credits`.
+
+The composer carries two things:
+
+- **Per-model badge, inside the model name** (`conversation.input.model.label`): the
+  selected model's credit multiplier (`×0.11`, or `免费` for a zero-cost model) and what
+  that model has spent today. This slot's props carry the exact provider/model the
+  session is routed to, so switching models changes it immediately — a global total here
+  would be misleading, because it cannot answer "what does the model I just picked cost".
+  The badge is **filtered by provider id** (`local-gateway` by default): the official
+  DeepSeek account ships a model with the same id (`deepseek-v4-pro` exists on both
+  sides), and matching on the id alone would attach WorkBuddy's price to it.
+- **Totals chip next to the send button** (`conversation.input.right`): today's total
+  credits plus the subscription window's remaining share; click for the quota window, the
+  today/7d/30d/all totals and the per-model leaderboard. The chip **hides itself** while
+  the session is routed to another provider, and comes back when the session returns to
+  a WorkBuddy model.
+
+> `conversation.input.model.label` is a `single` slot: a contribution **replaces** the
+> built-in label, so the component renders the model name itself and appends the badge.
+
+Both surfaces key off the **route id**, never the model id alone. DSH ships an official
+DeepSeek account whose model ids are the same strings WorkBuddy serves
+(`deepseek-v4-pro` exists on both sides), so an id-only match would print WorkBuddy's
+×0.51 next to DeepSeek's own model. The label therefore compares `provider.id` with the
+route this bundle owns (`local-gateway` by default, reported by
+`GET /local-bridge/status`), and the chip reads the session's live selection from the
+model-selection Client service and hides itself while another provider is selected.
 
 ---
 
@@ -150,16 +236,20 @@ dsh-local-bridge/
 ├── README.md                  ← this file (plugin + install guide)
 ├── .gitignore
 ├── bundle/                    ← the DSH plugin bundle (install this)
-│   ├── package.json           ← dsh.bundle.patch manifest + display exports
-│   ├── cordis.patch.yml       ← llm-pi-ai provider config override
+│   ├── package.json           ← dsh.bundle.patch + dsh.client manifest
+│   ├── cordis.patch.yml       ← provider bootstrap + Host plugin row
+│   ├── host.js                ← Host plugin: live model sync + /local-bridge/* routes
+│   ├── client.js              ← Client plugin: composer credit/quota badge
 │   ├── locale/en.json         ← Plugin Manager title/description (EN)
 │   ├── locale/zh.json         ← Plugin Manager title/description (ZH)
-│   └── icon.svg               ← original artwork
+│   ├── icon.svg               ← original artwork
+│   └── test-plugin.mjs / test-sync.mjs  ← offline tests
 ├── bridge/                    ← the standalone Node service (run this)
-│   ├── wb-bridge.mjs          ← the server
+│   ├── wb-bridge.mjs          ← the server (chat proxy + catalog + credit ledger)
+│   ├── usage-store.mjs        ← per-day credit aggregates, recent ledger, quota state
 │   ├── start-wb-bridge.cmd    ← double-click to run
 │   ├── install-tasks.ps1      ← logon / watchdog / daily tasks
-│   ├── refresh-models.mjs     ← sync the DSH model list
+│   ├── refresh-models.mjs     ← manual write of the bootstrap model list
 │   ├── probe-models.mjs       ← dump the upstream catalog
 │   ├── watchdog.mjs / daily-check.mjs / tool-rename.mjs / config.mjs
 │   ├── config.example.json    ← optional per-machine overrides

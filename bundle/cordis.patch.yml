@@ -1,22 +1,28 @@
-# dsh-local-bridge — configuration-only DSH plugin bundle
+# dsh-local-bridge — DSH plugin bundle (Host plugin + Client UI + provider config)
 #
-# This is a Loader patch (the same dialect as the profile's cordis.patch.yml). It does
-# NOT start the bridge process; the bridge is a separate local service (see ../bridge).
-# Installing this bundle only registers the local OpenAI-compatible endpoint as a
-# provider on @deepseek-ai/dsh-llm-pi-ai, which dsh-base already mounts (id: llm-pi-ai,
-# empty config). An id-targeted override — not an insert — is intentional: llm-pi-ai is
-# a single instance whose config.providers holds every provider, so a second row would
-# create a duplicate service instead of adding one provider.
+# Three layers live in this one patch:
+#
+#   1. The `- id: llm-pi-ai` override below registers the local OpenAI-compatible
+#      endpoint as a provider on @deepseek-ai/dsh-llm-pi-ai (dsh-base already mounts that
+#      row, id: llm-pi-ai, with an empty config). An id-targeted override — not an
+#      insert — is intentional: llm-pi-ai is a single instance whose config.providers
+#      holds every provider, so a second row would create a duplicate service instead
+#      of adding one provider. This layer is the BOOTSTRAP model list; once DSH runs,
+#      the bundle's own Host plugin keeps it in sync with the bridge
+#      (`GET /v1/catalog`) and writes the live list into the profile patch.
+#
+#   2. The inserted `local-bridge` row is the Host plugin (index.js): live model sync +
+#      same-origin /local-bridge/* routes for the Client half.
+#
+#   3. package.json's `dsh.client` loads client.js (composer usage badge).
 #
 # Layer order note: the profile's own cordis.patch.yml is applied AFTER every bundle
-# layer. If that file already contains an `- id: llm-pi-ai` override, it wins; merge the
-# `providers.local-gateway` block below into it instead of relying on this bundle.
-# See README.md -> "If you already configure llm-pi-ai yourself".
+# layer. The Host plugin writes the live model list there (that is how runtime model
+# sync reaches the picker), so after the first sync that file intentionally wins over
+# the bootstrap list here.
 #
 # `config` is replaced wholesale by the Loader (never deep-merged), which is why the
-# compat block is restated here. The model list is account-specific: it reflects what
-# this WorkBuddy account offered when the bundle was authored. Refresh it on any new
-# machine with `node bridge/refresh-models.mjs --apply` (see bridge/README.md).
+# compat block is restated here.
 
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
@@ -165,3 +171,15 @@
       supportsStore: false
       maxTokensField: max_tokens
       requiresReasoningContentOnAssistantMessages: true
+
+# Host plugin: keeps the `local-gateway` route's model list in step with the bridge and
+# serves the same-origin /local-bridge/* routes the Client badge reads.
+- insert:
+    - id: local-bridge
+      name: '@local/dsh-local-bridge'
+      config:
+        baseURL: http://127.0.0.1:8791
+        routeId: llm-pi-ai
+        providerId: local-gateway
+        syncModels: true
+        syncIntervalMs: 60000

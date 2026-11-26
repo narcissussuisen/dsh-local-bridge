@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { renameTool, TOOL_RENAME } from './tool-rename.mjs'
+import { UsageStore, roundCredit } from './usage-store.mjs'
 
 const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
@@ -37,6 +38,15 @@ const argOf = (flag, fallback) => {
 const PORT = Number(argOf('--port', process.env.WB_BRIDGE_PORT ?? '8791'))
 const HOST = '127.0.0.1'
 const WB_EXE = argOf('--exe', process.env.WORKBUDDY_ELECTRON_BIN ?? findWorkBuddyExe())
+
+// How long a model-catalog read is reused. The old 10 minutes made the picker drift
+// for too long after the upstream roster changed; 60 s is cheap (one /v3/config call)
+// and is what the DSH plugin polls. `?refresh=1` bypasses it.
+const CATALOG_TTL_MS = Math.max(10_000, Number(argOf('--catalog-ttl-ms', process.env.WB_BRIDGE_CATALOG_TTL_MS ?? '60000')))
+
+// Credit / quota accounting lives on disk, outside the repo's tracked files.
+const USAGE_DIR = argOf('--usage-dir', process.env.WB_BRIDGE_USAGE_DIR ?? path.join(BRIDGE_DIR, 'usage'))
+const usage = new UsageStore(USAGE_DIR)
 
 // Upstream retry policy. Measured on 2026-11-03: every hard failure that day was a
 // transient 429 (6x) or 500 (2x) inside one busy window — never a fingerprint reject.
@@ -238,8 +248,16 @@ function chatHeaders(c) {
 }
 
 // ---------------------------------------------------------------- model catalog
-let catalog = { at: 0, models: [] }
-const CATALOG_TTL = 10 * 60_000
+// One catalog object is the single source of truth for /v1/models, /v1/catalog and the
+// DSH model-sync plugin. It carries metadata (window sizes, image/tool support, the
+// billing multiplier upstream prints as `credits`) merged from the same /v3/config
+// payload, so the picker never has to guess a context window.
+//
+// Failure policy: a failed or empty catalog read keeps the last good list and records
+// `error`; it never publishes an empty roster over a populated one. The 2026-11-24
+// daily check found the old code doing exactly that ("catalog: 0 models"), which made
+// the bridge look like it had no models while chats still worked.
+let catalog = { at: 0, models: [], hash: '', source: null, error: null }
 
 // DSH: the CN catalog endpoint splits its roster by client identity. A CLI-shaped
 // User-Agent yields the chat-capable "cli" roster; an App-shaped one yields the
@@ -248,43 +266,191 @@ const CATALOG_TTL = 10 * 60_000
 // keeps using for chat too.
 const CATALOG_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
 
-async function loadModels(force = false) {
-  if (!force && catalog.models.length && Date.now() - catalog.at < CATALOG_TTL) return catalog.models
+/** Normalise one upstream descriptor into the shape /v1/catalog serves. */
+function toModelEntry(id, meta) {
+  const m = meta && typeof meta === 'object' ? meta : {}
+  const contextWindow = Number(m.maxInputTokens) || Number(m.maxAllowedSize) || 0
+  const maxTokens = Number(m.maxOutputTokens) || 0
+  // Upstream reports a single default thinking level (`reasoning.effort`) rather than
+  // a list, so a brand-new model is offered exactly the level upstream itself uses.
+  // Curated multi-level entries already present in DSH keep their levels (the sync
+  // plugin preserves an existing entry's reasoningEfforts).
+  const effort =
+    (m.reasoning && typeof m.reasoning.effort === 'string' && m.reasoning.effort) ||
+    (m.supportsReasoning || m.onlyReasoning ? 'high' : null)
+  return {
+    id,
+    name: typeof m.name === 'string' && m.name ? m.name : id,
+    contextWindow,
+    maxTokens,
+    input: m.supportsImages ? ['text', 'image'] : ['text'],
+    supportsTools: m.supportsToolCall !== false,
+    reasoningEfforts: effort ? { [effort]: effort } : null,
+    credits: typeof m.credits === 'string' && m.credits ? m.credits : null,
+    relatedModels: m.relatedModels && typeof m.relatedModels === 'object' ? m.relatedModels : null,
+    description:
+      (typeof m.descriptionZh === 'string' && m.descriptionZh) ||
+      (typeof m.descriptionEn === 'string' && m.descriptionEn) ||
+      null,
+  }
+}
+
+function catalogHash(models) {
+  return createHash('sha256')
+    .update(
+      models
+        .map((m) => `${m.id}|${m.name}|${m.contextWindow}|${m.maxTokens}|${m.credits ?? ''}|${m.input.join('+')}|${Object.keys(m.reasoningEfforts ?? {}).join('+')}`)
+        .join('\n'),
+    )
+    .digest('hex')
+    .slice(0, 16)
+}
+
+/**
+ * Read the upstream catalog. Returns the cached object unless `force` (or the TTL)
+ * says otherwise. Throws only when no previous catalog exists at all.
+ */
+async function loadCatalog(force = false) {
+  if (!force && catalog.models.length && Date.now() - catalog.at < CATALOG_TTL_MS) return catalog
   const c = await loadCredential()
   const base = c.global ? GLOBAL_CHAT : CN_CHAT
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await fetch(`${base}/v3/config`, {
-      headers: { ...commonHeaders(c), 'User-Agent': CATALOG_UA, Authorization: `Bearer ${c.accessToken}` },
-      signal: AbortSignal.timeout(20000),
-    })
-    if (r.status === 401 && attempt === 0) { await refreshCredential(); continue }
-    const env = await r.json()
-    if (env.code !== 0) throw new Error(`catalog failed: code ${env.code} ${env.msg ?? ''}`)
-    const data = env.data ?? {}
-
-    // Prefer the "cli" agent's roster: those are the chat models this bridge can serve.
-    const agents = Array.isArray(data.agents) ? data.agents : []
-    const cliAgent = agents.find((a) => a && (a.name === 'cli' || a.id === 'cli')) ?? agents[0]
-    const fromAgents = Array.isArray(cliAgent?.models) ? cliAgent.models.filter((m) => typeof m === 'string') : []
-
-    const ids = new Set(fromAgents)
-    if (ids.size === 0) {
-      for (const m of data.models ?? []) {
-        const id = typeof m === 'string' ? m : m?.id ?? m?.model ?? m?.name
-        if (id) ids.add(id)
+  let lastError = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(`${base}/v3/config`, {
+        headers: { ...commonHeaders(c), 'User-Agent': CATALOG_UA, Authorization: `Bearer ${c.accessToken}` },
+        signal: AbortSignal.timeout(20000),
+      })
+      if (r.status === 401 || r.status === 403) {
+        // Same rotation problem as the chat path: the app restarted, the stored token
+        // changed, and the in-memory one is dead. Re-read before spending a refresh.
+        if (attempt === 0) { await loadCredential({ force: true }); continue }
+        if (attempt === 1) { await refreshCredential(); continue }
       }
+      const env = await r.json()
+      if (env.code !== 0) throw new Error(`catalog failed: code ${env.code} ${env.msg ?? ''}`)
+      const data = env.data ?? {}
+
+      // Prefer the "cli" agent's roster: those are the chat models this bridge can serve.
+      const agents = Array.isArray(data.agents) ? data.agents : []
+      const cliAgent = agents.find((a) => a && (a.name === 'cli' || a.id === 'cli')) ?? agents[0]
+      const fromAgents = Array.isArray(cliAgent?.models) ? cliAgent.models.filter((m) => typeof m === 'string') : []
+
+      const ids = new Set(fromAgents)
+      const meta = new Map()
+      for (const m of data.models ?? []) {
+        if (!m || typeof m !== 'object') continue
+        const id = typeof m === 'string' ? m : m.id
+        if (typeof id !== 'string' || !id) continue
+        meta.set(id, m)
+        // data.models is the metadata table; use it as a fallback roster only when the
+        // agent roster is absent, and only for chat-capable entries.
+        if (ids.size === 0) ids.add(id)
+      }
+      const models = [...ids].map((id) => toModelEntry(id, meta.get(id)))
+      if (models.length === 0) throw new Error('catalog returned no chat models')
+
+      catalog = {
+        at: Date.now(),
+        models,
+        hash: catalogHash(models),
+        source: fromAgents.length ? `agent "${cliAgent?.name ?? cliAgent?.id ?? '?'}"` : 'data.models fallback',
+        error: null,
+      }
+      const credits = models.filter((m) => m.credits).length
+      log(`catalog: ${models.length} models (source: ${catalog.source}, hash ${catalog.hash}, ${credits} with a credit multiplier)`)
+      return catalog
+    } catch (e) {
+      lastError = e
+      if (attempt < 2) await sleep(400 * (attempt + 1))
     }
-    catalog = { at: Date.now(), models: [...ids] }
-    log(`catalog: ${catalog.models.length} models (source: ${fromAgents.length ? `agent "${cliAgent?.name ?? cliAgent?.id}"` : 'data.models fallback'})`)
-    return catalog.models
   }
-  return catalog.models
+  // Keep the last good roster; surface the failure instead of publishing emptiness.
+  catalog = { ...catalog, error: String(lastError?.message ?? lastError ?? 'catalog failed') }
+  log(`catalog: refresh failed — keeping ${catalog.models.length} cached model(s): ${catalog.error}`)
+  if (!catalog.models.length) throw lastError ?? new Error('catalog unavailable')
+  return catalog
+}
+
+// ---------------------------------------------------------------- credit accounting
+// Upstream reports the cost of a completed chat in the terminal `usage` object (the
+// last SSE chunk, or the single reply for a non-stream request):
+//
+//   usage: {
+//     prompt_tokens, completion_tokens, total_tokens,
+//     completion_tokens_details: { reasoning_tokens },
+//     prompt_cache_hit_tokens,
+//     credit: 0.01,                     // credits actually charged for this request
+//     quota: { model: "hy4-flash", percent: 3.2, reset_at: "1795619133",
+//              shared_models: [] } | null
+//   }
+//
+// `credit` is 0 on a free tier/model (~0.01 on a paid subscription tier), and `quota`
+// is present only for model families that meter a subscription window. Percent is the
+// share of the window *already used*; reset_at is epoch seconds.
+function usageOf(chunk) {
+  const u = chunk && typeof chunk === 'object' ? chunk.usage : null
+  if (!u || typeof u !== 'object') return null
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  const quota = u.quota && typeof u.quota === 'object'
+    ? {
+        model: typeof u.quota.model === 'string' ? u.quota.model : null,
+        percent: Number.isFinite(Number(u.quota.percent)) ? Number(u.quota.percent) : null,
+        resetAt: Number.isFinite(Number(u.quota.reset_at)) ? new Date(Number(u.quota.reset_at) * 1000).toISOString() : null,
+        sharedModels: Array.isArray(u.quota.shared_models) ? u.quota.shared_models : [],
+      }
+    : null
+  return {
+    credit: roundCredit(num(u.credit)),
+    promptTokens: num(u.prompt_tokens),
+    completionTokens: num(u.completion_tokens),
+    totalTokens: num(u.total_tokens) || num(u.prompt_tokens) + num(u.completion_tokens),
+    cachedTokens: num(u.prompt_cache_hit_tokens ?? u.cached_tokens),
+    reasoningTokens: num(u.completion_tokens_details?.reasoning_tokens ?? u.completion_thinking_tokens),
+    quota,
+  }
+}
+
+/** Persist one completed request's cost. Never throws into the chat path. */
+function recordUsage({ requested, upstreamModel, usage: u, started, status, stream }) {
+  try {
+    usage.record({
+      at: Date.now(),
+      model: requested?.model ?? upstreamModel ?? null,
+      upstreamModel: upstreamModel ?? null,
+      credit: u?.credit ?? 0,
+      promptTokens: u?.promptTokens ?? 0,
+      completionTokens: u?.completionTokens ?? 0,
+      totalTokens: u?.totalTokens ?? 0,
+      cachedTokens: u?.cachedTokens ?? 0,
+      reasoningTokens: u?.reasoningTokens ?? 0,
+      status,
+      durationMs: Date.now() - started,
+      stream,
+      quota: u?.quota ?? null,
+    })
+    if (u && (u.credit || u.quota)) {
+      log(
+        `  usage: credit=${u.credit}${u.quota ? ` quota=${u.quota.model ?? '?'} used=${u.quota.percent ?? '?'}% reset=${u.quota.resetAt ?? '?'}` : ''} tokens=${u.promptTokens}+${u.completionTokens}`,
+      )
+    }
+  } catch (e) {
+    log('  usage record failed:', e?.message ?? e)
+  }
 }
 
 // ---------------------------------------------------------------- http helpers
+// The DSH page fetches these routes from the renderer (a dsh-app:// origin), so every
+// reply is readable cross-origin. The bridge already only listens on loopback.
+const CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization',
+  'access-control-max-age': '86400',
+}
 const sendJson = (res, status, obj) => {
   const body = JSON.stringify(obj)
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store', ...CORS_HEADERS })
   res.end(body)
 }
 const openAIError = (res, status, type, message) => sendJson(res, status, { error: { message, type, code: type } })
@@ -686,8 +852,15 @@ async function chat(req, res) {
   try { originalTools = JSON.parse(raw) } catch { /* ignore */ }
   const reverseMap = reverseMapFor(originalTools)
 
-  const attemptFetch = async (body, refresh) => {
-    const c = refresh ? await refreshCredential() : await loadCredential()
+  const attemptFetch = async (body, mode = 'cached') => {
+    // 'cached'  : use the in-memory credential
+    // 'reread'  : re-open WorkBuddy's login state (the app rotates it on restart)
+    // 'refresh' : call the refresh-token endpoint
+    const c = mode === 'refresh'
+      ? await refreshCredential()
+      : mode === 'reread'
+        ? await loadCredential({ force: true })
+        : await loadCredential()
     const base = c.global ? GLOBAL_CHAT : CN_CHAT
     return fetch(`${base}/v2/chat/completions`, {
       method: 'POST',
@@ -700,16 +873,34 @@ async function chat(req, res) {
   // One shape, retried on transient upstream trouble.
   // Returns { ok:true, response } or { ok:false, status, text } — the failing body is
   // read exactly once here, because it cannot be read again after being drained.
-  const fetchWithRetry = async (body) => {    const startedBackoff = Date.now()
+  const fetchWithRetry = async (body) => {
+    const startedBackoff = Date.now()
     for (let attempt = 1; ; attempt++) {
       let r = null
       let networkError = null
       try {
-        r = await attemptFetch(body, false)
-        if ((r.status === 401 || r.status === 403) && !refreshed) {
+        r = await attemptFetch(body, 'cached')
+        // 401/403 means the cached credential is no longer accepted. WorkBuddy rotates
+        // the stored token when the desktop app restarts, and the bridge keeps the old
+        // one in memory for the life of the process — so re-read the login state first,
+        // then fall back to the refresh-token endpoint. This was a real outage: the app
+        // restarted at 23:20 and every chat returned an empty 401 from the stale token.
+        if ((r.status === 401 || r.status === 403) && !reread) {
+          await r.text().catch(() => '')
+          reread = true
+          log('  upstream rejected the cached credential — re-reading the WorkBuddy login state')
+          try {
+            r = await attemptFetch(body, 'reread')
+          } catch (e) {
+            networkError = String(e?.message ?? e)
+            r = null
+          }
+        }
+        if (r && (r.status === 401 || r.status === 403) && !refreshed) {
           await r.text().catch(() => '')
           refreshed = true
-          r = await attemptFetch(body, true)
+          log('  still rejected — trying the refresh-token endpoint')
+          r = await attemptFetch(body, 'refresh')
         }
       } catch (e) {
         networkError = String(e?.message ?? e)
@@ -741,6 +932,7 @@ async function chat(req, res) {
   let usedVariant = null
   let lastError = null
   let refreshed = false
+  let reread = false
 
   for (const variant of bodyVariants(prepared)) {
     const outcome = await fetchWithRetry(variant.body)
@@ -766,6 +958,7 @@ async function chat(req, res) {
       const j = JSON.parse(lastError?.text ?? '')
       msg = `${lastError.status} ${j.code ?? ''} ${j.msg ?? msg}`.trim()
     } catch { /* keep raw text */ }
+    recordUsage({ requested, upstreamModel: requested?.model ?? null, usage: null, started, status, stream: wantsStream })
     return openAIError(res, status === 401 ? 401 : 502, 'upstream_error', msg)
   }
 
@@ -784,6 +977,7 @@ async function chat(req, res) {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
+      ...CORS_HEADERS,
     })
     const reader = upstream.body.getReader()
     const decoder = new TextDecoder()
@@ -792,6 +986,8 @@ async function chat(req, res) {
     // finds the real tool. The upstream sends the whole name in the first delta for an
     // index, but we accumulate per index anyway so a future split start still works.
     const nameSeen = new Map()   // index -> renamed name accumulated so far
+    let lastUsage = null
+    let upstreamModel = null
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -813,6 +1009,9 @@ async function chat(req, res) {
           }
           restoreToolNames(chunk, nameSeen, reverseMap)
           if (!chunk.object) chunk.object = 'chat.completion.chunk'
+          const observed = usageOf(chunk)
+          if (observed) lastUsage = observed
+          if (typeof chunk.model === 'string' && chunk.model) upstreamModel = chunk.model
           res.write(`data: ${JSON.stringify(chunk)}\n\n`)
         }
       }
@@ -821,6 +1020,7 @@ async function chat(req, res) {
     } finally {
       if (buffer.trim()) res.write(buffer)
       res.end()
+      recordUsage({ requested, upstreamModel, usage: lastUsage, started, status: 200, stream: true })
     }
     return
   }
@@ -835,7 +1035,7 @@ async function chat(req, res) {
   let content = ''
   let reasoning = ''
   let finish = null
-  let usage = null
+  let usageRaw = null
   for (;;) {
     const { value, done } = await reader.read()
     if (done) break
@@ -850,7 +1050,7 @@ async function chat(req, res) {
       let chunk
       try { chunk = JSON.parse(payload) } catch { continue }
       model = chunk.model ?? model
-      if (chunk.usage) usage = chunk.usage
+      if (chunk.usage) usageRaw = chunk.usage
       const choice = chunk.choices?.[0]
       if (!choice) continue
       if (choice.delta?.content) content += choice.delta.content
@@ -858,14 +1058,128 @@ async function chat(req, res) {
       if (choice.finish_reason) finish = choice.finish_reason
     }
   }
+  recordUsage({ requested, upstreamModel: model, usage: usageOf({ usage: usageRaw }), started, status: 200, stream: false })
   return sendJson(res, 200, {
     id,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: 'assistant', content, ...(reasoning ? { reasoning_content: reasoning } : {}) }, finish_reason: finish ?? 'stop' }],
-    usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usageRaw ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   })
+}
+
+// ---------------------------------------------------------------- reporting
+// Shapes here are deliberately stable and small: the DSH badge polls them every
+// minute, and anything that reads them may be a plugin this bridge does not control.
+const iso = (at) => (at ? new Date(at).toISOString() : null)
+
+function catalogInfo() {
+  return {
+    hash: catalog.hash,
+    fetchedAt: iso(catalog.at),
+    ageMs: catalog.at ? Date.now() - catalog.at : null,
+    stale: !catalog.at || Date.now() - catalog.at > CATALOG_TTL_MS,
+    source: catalog.source,
+    error: catalog.error,
+    models: catalog.models,
+  }
+}
+
+/**
+ * Magpie-compatible subscription snapshot (`GET /v1/magpie/quotas`).
+ *
+ * Magpie's own shape is `{ data: [{ provider, name, kind, plan, user, readAt,
+ * windows: [{ name, used, remaining, resetsAt, display, amount, limit, unit }] }] }`
+ * with `used`/`remaining` as percentages. WorkBuddy reports only the used share of a
+ * metering window (`usage.quota.percent`) plus the reset instant, so this bridge fills
+ * those fields and adds the credit ledger under `credits`, which Magpie has no
+ * equivalent for.
+ */
+function quotasReport() {
+  const c = credential
+  const q = usage.quotaState()
+  const today = usage.summary('today')
+  const week = usage.summary('7d')
+  const month = usage.summary('30d')
+  const all = usage.summary('all')
+
+  const windows = []
+  if (q && Number.isFinite(Number(q.percent))) {
+    const used = Math.max(0, Math.min(100, Number(q.percent)))
+    windows.push({
+      name: q.model ? `订阅额度 · ${q.model}` : '订阅额度',
+      used,
+      remaining: Math.max(0, 100 - used),
+      resetsAt: q.resetAt ?? null,
+      display: `已用 ${used.toFixed(2)}%`,
+      unit: 'percent',
+      readAt: q.observedAt ?? null,
+    })
+  }
+
+  return {
+    object: 'list',
+    ok: true,
+    service: 'wb-bridge',
+    generatedAt: new Date().toISOString(),
+    data: [
+      {
+        provider: 'workbuddy',
+        name: 'WorkBuddy',
+        kind: 'subscription',
+        plan: c ? (c.global ? 'WorkBuddy (global)' : 'WorkBuddy (CN)') : null,
+        user: c?.uid ? `${String(c.uid).slice(0, 4)}…` : null,
+        readAt: new Date().toISOString(),
+        windows,
+        credits: {
+          unit: 'credits',
+          today: today.credits,
+          sevenDays: week.credits,
+          thirtyDays: month.credits,
+          total: all.credits,
+          requests: { today: today.requests, sevenDays: week.requests, thirtyDays: month.requests, total: all.requests },
+          byModel: month.byModel,
+        },
+        catalog: { models: catalog.models.length, hash: catalog.hash, fetchedAt: iso(catalog.at), error: catalog.error },
+        balance: null,
+      },
+    ],
+  }
+}
+
+const PERIOD_WINDOW = { '1d': 'today', '7d': '7d', '30d': '30d', all: 'all', today: 'today' }
+
+function usageReport(period = '30d') {
+  const window = PERIOD_WINDOW[period] ?? '30d'
+  const s = usage.summary(window)
+  const byModel = Object.entries(s.byModel)
+    .map(([model, m]) => ({ model, ...m }))
+    .sort((a, b) => b.credits - a.credits || b.requests - a.requests)
+  return {
+    ok: true,
+    service: 'wb-bridge',
+    period,
+    window,
+    generatedAt: new Date().toISOString(),
+    since: s.since,
+    totals: {
+      credits: s.credits,
+      units: 'credits',
+      requests: s.requests,
+      calls: s.requests,
+      errors: s.errors,
+      promptTokens: s.promptTokens,
+      completionTokens: s.completionTokens,
+      totalTokens: s.totalTokens,
+      reasoningTokens: s.reasoningTokens,
+      cachedTokens: s.cachedTokens,
+    },
+    byModel,
+    byDay: s.byDay,
+    quota: usage.quotaState(),
+    catalog: { models: catalog.models.length, hash: catalog.hash, fetchedAt: iso(catalog.at) },
+  }
 }
 
 // ---------------------------------------------------------------- server
@@ -877,22 +1191,70 @@ const server = createServer(async (req, res) => {
     res.on('finish', () => log(`${req.method} ${url.pathname} -> ${res.statusCode}`))
   }
   try {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'content-length': '0', ...CORS_HEADERS })
+      return res.end()
+    }
     if (req.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/')) {
       const c = credential
+      const q = usage.quotaState()
       return sendJson(res, 200, {
         ok: true,
         service: 'wb-bridge',
+        version: 2,
         region: c ? (c.global ? 'global' : 'cn') : 'unknown',
         credentialCached: Boolean(c),
         expiresAt: c?.expiresAt ? new Date(c.expiresAt).toISOString() : null,
         models: catalog.models.length,
+        catalogHash: catalog.hash,
+        catalogAt: iso(catalog.at),
+        catalogError: catalog.error,
+        creditsToday: usage.todayCredits(),
+        creditsTotal: usage.totalCredits(),
+        quota: q ? { model: q.model ?? null, usedPercent: q.percent ?? null, resetsAt: q.resetAt ?? null } : null,
+        usage: usage.stats(),
         exe: WB_EXE,
         appVersion: appVersion(),
       })
     }
     if (req.method === 'GET' && url.pathname === '/v1/models') {
-      const models = await loadModels()
-      return sendJson(res, 200, { object: 'list', data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'workbuddy' })) })
+      const c = await loadCatalog(url.searchParams.get('refresh') === '1')
+      return sendJson(res, 200, {
+        object: 'list',
+        data: c.models.map((m) => ({
+          id: m.id,
+          object: 'model',
+          created: 0,
+          owned_by: 'workbuddy',
+          name: m.name,
+          ...(m.contextWindow ? { context_length: m.contextWindow } : {}),
+          ...(m.maxTokens ? { max_output_tokens: m.maxTokens } : {}),
+          input_modalities: m.input,
+          x_workbuddy: {
+            credits: m.credits,
+            supportsTools: m.supportsTools,
+            relatedModels: m.relatedModels,
+            description: m.description,
+          },
+        })),
+        x_catalog: { hash: c.hash, fetchedAt: iso(c.at), source: c.source, error: c.error, ttlMs: CATALOG_TTL_MS },
+      })
+    }
+    // Richer catalog for the DSH model-sync plugin: everything /v1/models carries plus
+    // the fields pi-ai needs to build a route entry in one pass.
+    if (req.method === 'GET' && url.pathname === '/v1/catalog') {
+      await loadCatalog(url.searchParams.get('refresh') === '1')
+      return sendJson(res, 200, { object: 'catalog', ok: true, ...catalogInfo() })
+    }
+    // Magpie-compatible quota snapshot: WorkBuddy subscription windows + the local
+    // credit ledger (per request, per model, today/7d/30d/all).
+    if (req.method === 'GET' && url.pathname === '/v1/magpie/quotas') return sendJson(res, 200, quotasReport())
+    if (req.method === 'GET' && url.pathname === '/v1/magpie/usage') {
+      return sendJson(res, 200, usageReport(url.searchParams.get('period') ?? url.searchParams.get('window') ?? '30d'))
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/magpie/usage/requests') {
+      const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') ?? '50') || 50))
+      return sendJson(res, 200, { ok: true, object: 'list', data: usage.recentRequests(limit) })
     }
     if (req.method === 'POST' && url.pathname === '/v1/chat/completions') return await chat(req, res)
     return openAIError(res, 404, 'not_found', `no such route: ${req.method} ${url.pathname}`)
@@ -928,10 +1290,12 @@ server.on('error', async (err) => {
 server.listen(PORT, HOST, async () => {
   log(`wb-bridge listening on http://${HOST}:${PORT}`)
   log(`workbuddy exe: ${WB_EXE}`)
+  log(`usage ledger: ${USAGE_DIR} (${usage.stats().days} day file(s), ${usage.stats().recent} recent request(s))`)
   try {
     await loadCredential()
-    const models = await loadModels()
-    log(`ready — ${models.length} models available`)
+    const c = await loadCatalog(true)
+    log(`ready — ${c.models.length} models available (catalog hash ${c.hash})`)
+    if (usage.todayCredits()) log(`credits today: ${usage.todayCredits()} (total ${usage.totalCredits()})`)
     log('DSH: Settings → Models → add a custom provider')
     log(`     api=openai-completions  baseURL=http://${HOST}:${PORT}/v1  apiKey=(any)`)
   } catch (e) {
@@ -940,6 +1304,11 @@ server.listen(PORT, HOST, async () => {
   }
 })
 
-const shutdown = () => { log('shutting down'); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 2000) }
+const shutdown = () => {
+  log('shutting down')
+  try { usage.flush() } catch { /* best effort */ }
+  server.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 2000)
+}
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)

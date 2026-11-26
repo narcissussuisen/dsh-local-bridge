@@ -1,20 +1,29 @@
 {
   "name": "@local/dsh-local-bridge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Configuration-only DSH plugin bundle that registers the local WorkBuddy OpenAI-compatible bridge as an llm-pi-ai provider.",
+  "description": "DSH bundle for the local WorkBuddy bridge: live model sync, credit/quota accounting and a composer usage badge.",
   "exports": {
+    ".": "./host.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
+    "host.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" }
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
   },
   "engines": {
     "node": ">=22"

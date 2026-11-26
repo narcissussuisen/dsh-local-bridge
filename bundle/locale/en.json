@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Local WorkBuddy bridge",
-    "description": "Registers a local WorkBuddy OpenAI-compatible bridge as a DSH model provider (llm-pi-ai). Run the bridge service separately; this bundle only wires its configuration."
+    "title": "Local bridge (WorkBuddy)",
+    "description": "Keeps the DSH model list in sync with the local WorkBuddy bridge and shows credit/quota usage in the composer."
   }
 }

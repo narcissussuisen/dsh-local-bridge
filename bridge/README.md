@@ -18,13 +18,20 @@ DSH (@deepseek-ai/dsh-llm-pi-ai, api: openai-completions)
    WorkBuddy 桌面 App 的登录态（只读，不修改）
 ```
 
-三个路由：
+路由：
 
 | 路由 | 说明 |
 |---|---|
-| `GET /healthz` | 运行状态（region / 凭据缓存 / 令牌到期 / 模型数） |
-| `GET /v1/models` | 当前账号可对话的模型列表 |
+| `GET /healthz` | 运行状态（region / 凭据缓存 / 令牌到期 / 模型数 / 今日与累计积分 / 最近额度窗口） |
+| `GET /v1/models` | 当前账号可对话的模型列表（OpenAI 形状，附带上下文窗口、图片/工具能力、计费倍率） |
+| `GET /v1/catalog` | 同上的富元数据版本，供 DSH 插件做模型同步（`hash` 用于判断是否变化） |
+| `GET /v1/magpie/quotas` | Magpie 形状的额度快照（`{object:"list",data:[…]}`）+ 本地积分台账 |
+| `GET /v1/magpie/usage?period=1d\|7d\|30d\|all` | 积分/调用/token 汇总，含按模型与按天明细 |
+| `GET /v1/magpie/usage/requests?limit=N` | 最近 N 条逐请求积分记录 |
 | `POST /v1/chat/completions` | 对话；上游只支持流式，非流式请求由本脚本聚合成 JSON |
+
+所有响应都带 `access-control-allow-origin: *`，因为 DSH 页面（`dsh-app://` 或
+`http://127.0.0.1:<port>`）会从渲染进程直接读这些接口；服务本身仍只监听回环地址。
 
 ## 关键实现说明
 
@@ -110,17 +117,26 @@ provider 配置里的 `models[]` 需要写 `contextWindow`，否则 pi-ai 用默
 
 ### 上游模型变了怎么办
 
-这是**两层**的事，容易只做一半：
+v2 起这件事是**自动**的：桥的目录缓存 60 秒，DSH 的 Host 插件（`bundle/host.js`）
+每分钟读 `GET /v1/catalog`，发现清单变化就通过运行时的 `llm-pi-ai` 设置把新的
+`models[]` 写进去。pi-ai 会原子地重注册路由并广播 `llm/adapters-updated`，模型选择器
+当场刷新——不需要重启，也不需要手动改 YAML。
 
 ```
-上游模型目录 ──①桥自动感知──→ /v1/models（10 分钟缓存，无需干预）
-                                   │
-                                   ×  断层：桥从不改 DSH 的配置
-                                   ↓
-DSH 的 models[] ──②需要显式刷新──→ cordis.patch.yml
+上游 /v3/config ──→ 桥目录缓存（60 s，?refresh=1 可绕过）
+                      │
+                      ├─→ GET /v1/models、/v1/catalog（元数据：窗口/图片/工具/倍率/思考档）
+                      │
+                      └─→ DSH Host 插件（每 60 s 或页面刷新时 /local-bridge/sync）
+                            └─→ settings.mutate('llm-pi-ai', providers.local-gateway.models)
 ```
 
-第二层用 `refresh-models.mjs`：
+**已人工调过的条目不会被降级**：同一个 id 在 DSH 里已有 `reasoningEfforts`（例如
+`glm-5.3` 的 low/medium/high），同步时原样保留；只有**新出现**的模型采用上游自己
+声明的默认思考档。
+
+手动兜底仍在：`bundle/cordis.patch.yml` 里的一份是**引导清单**（首次安装、Host 插件
+还没跑时用），可以用 `refresh-models.mjs` 重写：
 
 ```cmd
 node refresh-models.mjs                 :: 只看差异，不写
@@ -146,6 +162,39 @@ node probe-models.mjs --json       :: 原始载荷
 > 同一个模型可能有多个 id 只是**计费档位不同**。例如 `hy4free` 与 `hy4std`
 > 元数据逐字段相同，只有 `credits` 分别是 `x0.00` 和 `x0.29`——免费额度和付费额度。
 > 客户端按 UA 合并显示为一个 "Hy4"，桥用 CLI UA 所以能看到两个。
+
+### 积分与额度
+
+上游在每次对话结束的那个 `usage` 对象里给出真实开销（流式是最后一条 chunk，非流式
+是聚合后的同一个对象）：
+
+```json
+{ "prompt_tokens": 99179, "completion_tokens": 306,
+  "completion_tokens_details": { "reasoning_tokens": 12 },
+  "prompt_cache_hit_tokens": 0,
+  "credit": 0.11,                      // 这次调用扣掉的积分
+  "quota": { "model": "hy4-flash",     // 只有按窗口计量的模型族才有
+             "percent": 3.2,           // 当前窗口已用百分比（0–100）
+             "reset_at": "1795619133", // epoch 秒，桥转成 ISO
+             "shared_models": [] } }
+```
+
+- **免费档/免费模型 `credit` 为 0**，付费订阅档按 token 量扣（实测 0.01–0.17/次）。
+- `quota` 只在部分模型族出现；没有就是 `null`。
+- 桥把每条完成的请求写进 `bridge/usage/`（已被 `.gitignore` 排除）：
+
+```
+usage/days/YYYY-MM-DD.json   当天聚合：requests / credits / tokens / byModel
+usage/recent.jsonl           最近 500 条逐请求记录
+usage/quota.json             最后一次观测到的额度窗口
+```
+
+- 账本只存模型 id、token 数、积分和耗时，**不存任何消息内容**；保留 60 天。
+- `GET /v1/magpie/usage?period=1d|7d|30d|all` 返回汇总 + 按模型 + 按天；
+  `GET /v1/magpie/usage/requests?limit=50` 返回逐条记录；
+  `GET /healthz` 里有 `creditsToday` / `creditsTotal`。
+- `GET /v1/magpie/quotas` 是 **Magpie 兼容形状**（`{object:"list",data:[…]}`），
+  除了额度窗口还把本地台账塞在 `credits` 字段里，方便现有 Magpie 额度 UI 直接读。
 
 ### 运行期自愈
 

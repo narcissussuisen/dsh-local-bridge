@@ -8,6 +8,10 @@ config.json
 # Daily self-check + watchdog output.
 reports/
 
+# Credit / quota ledger written by the bridge (per-day aggregates, recent requests,
+# last observed quota window). Local accounting data, never published.
+usage/
+
 # Archived request bodies from failed upstream calls. These CONTAIN FULL CONVERSATIONS
 # (system prompts, tool results, user turns) and can be megabytes each.
 failed-body-*.json

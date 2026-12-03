@@ -238,6 +238,9 @@ export class UsageStore {
         upstreamModel: entry.upstreamModel ?? null,
         provider: entry.provider ?? 'workbuddy',
         unit: entry.unit ?? null,
+        // Why this request went to that engine: `header` (a DSH provider route),
+        // `prefix` (a namespaced model id) or `default` (plain WorkBuddy id).
+        via: entry.via ?? null,
         credit: roundCredit(entry.credit),
         promptTokens: Number(entry.promptTokens) || 0,
         completionTokens: Number(entry.completionTokens) || 0,

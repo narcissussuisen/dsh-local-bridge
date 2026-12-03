@@ -127,18 +127,21 @@ The `headers.Authorization` value is a placeholder: `pi-ai` throws `No API key f
 
 The bundle is not a static provider list any more. Five parts cooperate:
 
-### 1. Real-time model list (`GET /v1/catalog` → Host plugin → `llm-pi-ai`)
+### 1. Real-time model list (`GET /v1/providers` → Host plugin → `llm-pi-ai`)
 
 The bridge reads the account's chat roster from `/v3/config` (one call, 60 s cache,
 `?refresh=1` bypasses it) and merges each model's metadata: context window, output cap,
 image support, tool support, the billing multiplier and the default thinking level.
 
-The Host plugin (`bundle/host.js`) polls that catalog every 60 s and, when it differs,
-writes the new list through DSH's **volatile** `llm-pi-ai` settings path. pi-ai
-re-registers the route atomically and the model picker re-reads it — no restart, no
-manual YAML edit. Model entries already curated in DSH keep their hand-written
-`reasoningEfforts`; a model that appears for the first time gets the thinking level
-upstream itself reports.
+The Host plugin (`bundle/host.js`) polls `/v1/providers` every 60 s and writes **one
+provider group per engine**: WorkBuddy stays on the configured provider id, every other
+engine becomes `local-bridge-<engine>` (for example `local-bridge-qoder`) with its own
+`x-bridge-upstream` header, so the stock picker lists them separately instead of mixing
+Qoder models into WorkBuddy. Groups go through DSH's **volatile** `llm-pi-ai` settings
+path; pi-ai re-registers the routes atomically and the model picker re-reads them — no
+restart, no manual YAML edit. Model entries already curated in DSH keep their
+hand-written `reasoningEfforts`; a model that appears for the first time gets the
+thinking level upstream itself reports.
 
 The Client also asks `/local-bridge/sync` on each 60 s refresh, which is what makes the
 first sync reliable even in a profile where the plugin was activated inside an HMR

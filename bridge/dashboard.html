@@ -66,6 +66,17 @@
   .linkbtn { background: none; border: none; color: var(--wb); padding: 0; font-size: 12px; }
   #toast { position: fixed; right: 18px; bottom: 18px; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; font-size: 12px; color: var(--muted); opacity: 0; transition: opacity .25s; pointer-events: none; }
   #toast.show { opacity: 1; }
+  .flow { display: flex; align-items: stretch; flex-wrap: wrap; gap: 8px; padding: 4px 0 2px; }
+  .hop { flex: 1 1 150px; min-width: 120px; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; position: relative; }
+  .hop .k { color: var(--dim); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+  .hop .v { font-size: 14px; margin-top: 4px; line-height: 1.35; overflow-wrap: anywhere; }
+  .hop .s { color: var(--dim); font-size: 11px; margin-top: 3px; }
+  .hop.wb { border-left: 3px solid var(--wb); }
+  .hop.qoder { border-left: 3px solid var(--qoder); }
+  .hop.magpie { border-left: 3px solid var(--magpie); }
+  .arrow { align-self: center; color: var(--dim); font-size: 14px; }
+  .flowmeta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; color: var(--muted); font-size: 12px; }
+  .flowmeta b { color: var(--text); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -109,6 +120,18 @@
   <h2>上游与健康</h2>
   <div class="grid up" id="upstreams"></div>
 
+  <h2>流量路径 <small id="flow-note">最近一次请求实际走的路</small></h2>
+  <div class="grid two">
+    <div>
+      <h2>当前路径</h2>
+      <div class="card" id="flow"><div class="empty">还没有请求</div></div>
+    </div>
+    <div>
+      <h2>路径构成 <small>最近 50 条</small></h2>
+      <div class="card" style="padding: 6px 10px"><table id="paths"><tbody><tr><td class="empty">加载中…</td></tr></tbody></table></div>
+    </div>
+  </div>
+
   <h2>订阅窗口与积分 <small>WorkBuddy 计量窗口（Magpie 兼容格式）</small></h2>
   <div class="grid up" id="quotas"></div>
 
@@ -116,7 +139,7 @@
   <div class="card" style="padding: 6px 10px; overflow-x: auto"><table id="requests"></table></div>
 
   <div class="foot">
-    <span>API：<a href="/v1/stats">/v1/stats</a> · <a href="/v1/upstreams">/v1/upstreams</a> · <a href="/v1/magpie/quotas">/v1/magpie/quotas</a> · <a href="/v1/catalog">/v1/catalog</a> · <a href="/healthz">/healthz</a></span>
+    <span>API：<a href="/v1/stats">/v1/stats</a> · <a href="/v1/providers">/v1/providers</a> · <a href="/v1/upstreams">/v1/upstreams</a> · <a href="/v1/magpie/quotas">/v1/magpie/quotas</a> · <a href="/v1/catalog">/v1/catalog</a> · <a href="/healthz">/healthz</a></span>
     <span>账本按 provider 分开计单位，总量 credits 只含 WorkBuddy。</span>
   </div>
 </main>
@@ -309,16 +332,75 @@ function renderRequests(list) {  const rows = Array.isArray(list) ? list.slice()
   note.textContent = rows.length ? `最近 ${rows.length} 条（新→旧）` : ''
   if (!rows.length) { $('requests').innerHTML = '<tbody><tr><td class="empty">还没有请求</td></tr></tbody>'; return }
   state.recentAvg = rows.reduce((n, r) => n + (Number(r.durationMs) || 0), 0) / rows.length
+  const viaLabel = (v) => (v === 'header' ? '按引擎' : v === 'prefix' ? '按前缀' : '默认')
   const head = '<thead><tr><th>时间</th><th>引擎</th><th>模型</th><th class="num">输入</th><th class="num">输出</th><th class="num">积分</th><th class="num">耗时</th><th>状态</th></tr></thead>'
   const body = rows.map((r) => {
     const s = Number(r.status) || 200
     const st = s >= 400 ? `<span class="tag err">${s}</span>` : `<span class="tag">${s}</span>`
-    return `<tr><td>${fmtTime(r.at)}</td><td><span class="tag ${cls(r.provider)}">${esc(r.provider || 'workbuddy')}</span></td>
+    return `<tr><td>${fmtTime(r.at)}</td><td><span class="tag ${cls(r.provider)}">${esc(r.provider || 'workbuddy')}</span> <span style="color:var(--dim);font-size:10px">${esc(viaLabel(r.via))}</span></td>
       <td>${esc(r.model || '—')}</td><td class="num">${fmtInt(r.promptTokens)}</td><td class="num">${fmtInt(r.completionTokens)}</td>
       <td class="num">${esc(fmtUnit(r.credit, r.unit))}</td><td class="num">${r.durationMs ? Math.round(r.durationMs) + 'ms' : '—'}</td><td>${st}</td></tr>`
   }).join('')
   $('requests').innerHTML = head + '<tbody>' + body + '</tbody>'
 }
+
+// The last request rendered as the actual hop chain: which engine the bridge chose,
+// why (provider route vs model prefix vs default), and which upstream model answered.
+function renderFlow(list, upstreams) {
+  const rows = Array.isArray(list) ? list : []
+  const latest = rows.length ? rows[rows.length - 1] : null
+  const box = $('flow')
+  const note = $('flow-note')
+  if (!latest) { box.innerHTML = '<div class="empty">还没有请求</div>'; note.textContent = '还没有请求'; return }
+  const engine = latest.provider || 'workbuddy'
+  const up = (Array.isArray(upstreams) ? upstreams : []).find((u) => u.id === engine)
+  const engineName = engine === 'workbuddy'
+    ? 'WorkBuddy（直连）'
+    : up ? `${up.displayName || engine} · ${String(up.baseUrl || '').replace(/^https?:\/\//, '')}` : engine
+  const via = latest.via === 'header' ? '按 provider 路由' : latest.via === 'prefix' ? '按模型前缀路由' : '默认 WorkBuddy'
+  const steps = [
+    { cls: '', k: 'DSH 会话', v: '客户端', s: '选择器里的引擎' },
+    { cls: '', k: 'local-bridge', v: '127.0.0.1:8791', s: '鉴权 · 记账 · 选上游' },
+    { cls: cls(engine), k: '引擎', v: engineName, s: via },
+    { cls: '', k: '模型', v: latest.model || '—', s: latest.upstreamModel && latest.upstreamModel !== latest.model ? '上游 id ' + latest.upstreamModel : '上游原样接收' },
+  ]
+  box.innerHTML = `<div class="flow">${steps.map((x, i) => `${i ? '<span class="arrow">→</span>' : ''}<div class="hop ${x.cls}"><div class="k">${esc(x.k)}</div><div class="v">${esc(x.v)}</div><div class="s">${esc(x.s)}</div></div>`).join('')}</div>
+    <div class="flowmeta">
+      <span>${esc(fmtTime(latest.at))}</span>
+      <span>输入 <b>${fmtInt(latest.promptTokens)}</b> · 输出 <b>${fmtInt(latest.completionTokens)}</b> tokens</span>
+      <span>费用 <b>${esc(fmtUnit(latest.credit, latest.unit))}</b></span>
+      <span>耗时 <b>${latest.durationMs ? Math.round(latest.durationMs) + ' ms' : '—'}</b></span>
+      <span>状态 <b>${esc(latest.status || 200)}</b>${latest.stream ? ' · 流式' : ''}</span>
+    </div>`
+  note.textContent = '最近一次请求 · ' + fmtTime(latest.at)
+}
+
+// Traffic split over the recent window, grouped by the actual path (engine → model)
+// rather than by model alone: the same model name can arrive from two engines.
+function renderPaths(list) {
+  const rows = Array.isArray(list) ? list : []
+  if (!rows.length) { $('paths').innerHTML = '<tbody><tr><td class="empty">没有请求</td></tr></tbody>'; return }
+  const groups = new Map()
+  for (const r of rows) {
+    const engine = r.provider || 'workbuddy'
+    const key = engine + '\u0000' + (r.model || '—')
+    const g = groups.get(key) || { engine, model: r.model || '—', n: 0, credits: 0, unit: r.unit, dur: 0 }
+    g.n += 1
+    g.credits += Number(r.credit) || 0
+    g.dur += Number(r.durationMs) || 0
+    if (r.unit) g.unit = r.unit
+    groups.set(key, g)
+  }
+  const total = rows.length
+  const head = '<thead><tr><th>路径</th><th class="num">请求</th><th class="num">积分</th><th class="num">平均耗时</th><th>占请求</th></tr></thead>'
+  const body = [...groups.values()].sort((a, b) => b.n - a.n).map((g) => `<tr>
+    <td><span class="tag ${cls(g.engine)}">${esc(g.engine)}</span> → ${esc(g.model)}</td>
+    <td class="num">${fmtInt(g.n)}</td><td class="num">${esc(fmtUnit(g.credits, g.unit))}</td>
+    <td class="num">${g.n ? Math.round(g.dur / g.n) + 'ms' : '—'}</td>
+    <td><div class="bar"><i style="width:${((100 * g.n) / total).toFixed(1)}%;background:${g.engine === 'qoder' ? 'var(--qoder)' : g.engine === 'magpie' ? 'var(--magpie)' : 'var(--wb)'}"></i></div></td></tr>`).join('')
+  $('paths').innerHTML = head + '<tbody>' + body + '</tbody>'
+}
+
 
 async function load() {
   try {
@@ -332,6 +414,8 @@ async function load() {
     state.last = { at: Date.now() }
     renderHealth(health, up)
     renderRequests(reqs.data)
+    renderFlow(reqs.data, up?.upstreams)
+    renderPaths(reqs.data)
     renderKpis(stats)
     renderTrend(stats)
     renderProviders(stats, up)

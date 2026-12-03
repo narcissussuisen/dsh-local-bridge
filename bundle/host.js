@@ -173,37 +173,69 @@ export function apply(ctx, config = {}) {
    * profile row id. The settings service is the fallback for a profile that mounts the
    * editor under a different service name.
    */
-  async function writeModels(nextModels) {
+  /** Merge a bridge provider entry's headers over the template's placeholder auth. */
+  function providerHeaders(previous, header) {
+    const prev = previous && typeof previous.headers === 'object' && previous.headers ? { ...previous.headers } : {}
+    const headers = Object.keys(prev).length ? prev : { Authorization: 'Bearer local-gateway-placeholder' }
+    // The routing header is what tells the bridge which engine a raw model id belongs
+    // to; the Authorization value stays the template placeholder (the bridge does not
+    // check it).
+    if (header && typeof header.name === 'string' && header.name) headers[header.name] = header.value ?? ''
+    return headers
+  }
+
+  /**
+   * Write one provider group per engine.
+   *
+   * Every group is a real pi-ai route section, so stock DSH groups the picker by
+   * provider: "WorkBuddy" with its own models, then "Qoder" with its own. That is the
+   * whole point — one merged provider made Qoder models look like WorkBuddy's.
+   *
+   * Primary path is the config editor (same writer dsh-settings uses; it resolves the
+   * live fiber and re-registers routes). Settings mutate is the fallback.
+   */
+  async function writeProviders(groups) {
     const editor = ctx.get('configEditor')
     if (editor && typeof editor.entries === 'function') {
       const entry = editor.entries().find((e) => e?.options?.id === cfg.routeId)
       if (entry) {
         await editor.edit(entry, (raw) => {
           const p = raw.providers && typeof raw.providers === 'object' ? raw.providers : {}
-          const r = p[cfg.providerId] && typeof p[cfg.providerId] === 'object' ? p[cfg.providerId] : {}
-          return {
-            ...raw,
-            providers: {
-              ...p,
-              [cfg.providerId]: {
-                ...r,
-                displayName: r.displayName ?? 'WorkBuddy',
-                api: r.api ?? 'openai-completions',
-                baseURL: r.baseURL ?? `${cfg.baseURL}/v1`,
-                headers: r.headers ?? { Authorization: 'Bearer local-gateway-placeholder' },
-                models: nextModels,
-              },
-            },
+          const providers = { ...p }
+          for (const g of groups) {
+            const prev = providers[g.key] && typeof providers[g.key] === 'object' ? providers[g.key] : {}
+            providers[g.key] = {
+              ...prev,
+              displayName: prev.displayName ?? g.displayName,
+              api: prev.api ?? g.api,
+              baseURL: prev.baseURL ?? g.baseURL,
+              headers: g.headers,
+              models: g.models,
+            }
           }
+          // An engine switched off at the bridge must not leave a dead provider group
+          // in the picker. Only groups this plugin owns are removed.
+          for (const key of Object.keys(providers)) {
+            if (key !== cfg.providerId && key.startsWith('local-bridge-') && !groups.some((g) => g.key === key)) delete providers[key]
+          }
+          return { ...raw, providers }
         })
         return 'configEditor'
       }
     }
     const settings = ctx.get('settings')
     if (settings && typeof settings.mutate === 'function') {
-      await settings.mutate(cfg.routeId, [
-        { op: 'set', path: ['providers', cfg.providerId, 'models'], value: nextModels },
-      ])
+      const ops = []
+      const current = ctx.get('settings')?.get?.(cfg.routeId)?.providers ?? {}
+      for (const g of groups) {
+        if (current && current[g.key]) {
+          ops.push({ op: 'set', path: ['providers', g.key, 'models'], value: g.models })
+          ops.push({ op: 'set', path: ['providers', g.key, 'headers'], value: g.headers })
+        } else {
+          ops.push({ op: 'set', path: ['providers', g.key], value: { displayName: g.displayName, api: g.api, baseURL: g.baseURL, headers: g.headers, models: g.models } })
+        }
+      }
+      await settings.mutate(cfg.routeId, ops)
       return 'settings'
     }
     throw new Error(`no editable "${cfg.routeId}" row and no settings service in this profile`)
@@ -213,43 +245,56 @@ export function apply(ctx, config = {}) {
     if (!cfg.syncModels || syncInFlight) return state.lastSyncAt
     syncInFlight = true
     try {
-      const catalog = await bridgeGet('/v1/catalog' + (force ? '?refresh=1' : ''))
-      state.catalog = { hash: catalog.hash, fetchedAt: catalog.fetchedAt, models: catalog.models?.length ?? 0, error: catalog.error ?? null }
-      state.lastCatalogHash = catalog.hash
-      const entries = Array.isArray(catalog.models) ? catalog.models : []
-      if (!entries.length) throw new Error('bridge catalog is empty')
+      // One request gives the engine split; the model ids inside each provider are the
+      // engine's own (the bridge routes by `x-bridge-upstream`, not by prefix).
+      const split = await bridgeGet('/v1/providers' + (force ? '?refresh=1' : ''))
+      const providers = Array.isArray(split?.providers) ? split.providers : []
+      if (!providers.length) throw new Error('bridge providers list is empty')
+      state.catalog = {
+        fetchedAt: split.generatedAt ?? null,
+        providers: providers.map((p) => ({ id: p.id, models: p.models?.length ?? 0 })),
+      }
+      state.lastCatalogHash = providers.map((p) => `${p.id}:${p.models?.length ?? 0}`).join('|')
 
-      // Read the current effective list from the route config (settings first, so a
-      // pending edit is seen).
+      // Read the current effective config (settings first, so a pending edit is seen).
       const editor = ctx.get('configEditor')
       const rows = editor && typeof editor.entries === 'function' ? editor.entries() : []
       const entry = rows.find((e) => e?.options?.id === cfg.routeId)
       const current = entry?.options?.config ?? {}
-      const providers = current.providers && typeof current.providers === 'object' ? current.providers : {}
-      const route = providers[cfg.providerId] && typeof providers[cfg.providerId] === 'object' ? providers[cfg.providerId] : {}
-      const existing = Array.isArray(route.models) ? route.models : []
-      const byId = new Map(existing.map((m) => [m?.id, m]))
-      const nextModels = entries.map((e) => modelEntry(e, byId.get(e.id)))
-      state.dshModels = nextModels.map((m) => m.id)
+      const currentProviders = current.providers && typeof current.providers === 'object' ? current.providers : {}
+
+      const groups = []
+      for (const p of providers) {
+        const key = p.id === 'workbuddy' ? cfg.providerId : `local-bridge-${p.id}`
+        const prevGroup = currentProviders[key] && typeof currentProviders[key] === 'object' ? currentProviders[key] : {}
+        const existing = Array.isArray(prevGroup.models) ? prevGroup.models : []
+        const byId = new Map(existing.map((m) => [m?.id, m]))
+        const nextModels = (Array.isArray(p.models) ? p.models : []).map((e) => modelEntry(e, byId.get(e.id)))
+        groups.push({
+          key,
+          displayName: p.displayName || p.id,
+          api: 'openai-completions',
+          baseURL: `${cfg.baseURL}/v1`,
+          headers: providerHeaders(prevGroup, p.header),
+          models: nextModels,
+          existing,
+        })
+      }
+      state.dshModels = groups.flatMap((g) => g.models.map((m) => `${g.key}/${m.id}`))
       state.lastModelIds = state.dshModels
 
-      if (modelsSignature(existing) === modelsSignature(nextModels)) {
+      const changed = groups.some((g) => modelsSignature(g.existing) !== modelsSignature(g.models))
+      if (!changed) {
         state.lastSyncAt = new Date().toISOString()
         state.lastSyncError = null
         return state.lastSyncAt
       }
 
-      const added = nextModels.filter((m) => !byId.has(m.id)).map((m) => m.id)
-      const removed = existing.filter((m) => !entries.some((e) => e.id === m?.id)).map((m) => m?.id)
-      const via = await writeModels(nextModels)
+      const via = await writeProviders(groups)
       state.synced += 1
       state.lastSyncAt = new Date().toISOString()
       state.lastSyncError = null
-      log(
-        `models synced via ${via}: ${nextModels.length} total` +
-          (added.length ? `, added ${added.join(', ')}` : '') +
-          (removed.length ? `, removed ${removed.join(', ')}` : ''),
-      )
+      log(`models synced via ${via}: ${groups.map((g) => `${g.key}(${g.models.length})`).join(', ')}`)
       return state.lastSyncAt
     } catch (e) {
       const msg = String(e?.message ?? e)
@@ -324,6 +369,14 @@ export function apply(ctx, config = {}) {
           const period = params.get('period') ?? '30d'
           const body = await bridgeGet('/v1/magpie/usage?period=' + encodeURIComponent(period))
           return { ...body, ok: true, base: cfg.baseURL }
+        }))
+        // Recent requests WITH their routing path (`provider` + `via` + model). The
+        // composer popover shows "last request went WorkBuddy → deepseek-v4.1-flash"
+        // from this, which is the one question the merged usage endpoint cannot answer.
+        scope.webServer.register(route('/local-bridge/trace', async (params) => {
+          const limit = Math.max(1, Math.min(50, Number(params.get('limit') ?? '8') || 8))
+          const body = await bridgeGet('/v1/magpie/usage/requests?limit=' + limit)
+          return { ok: true, base: cfg.baseURL, fetchedAt: new Date().toISOString(), trace: Array.isArray(body?.data) ? body.data : [] }
         }))
         scope.webServer.register(route('/local-bridge/sync', async (params) => {
           const at = await syncModels({ force: params.get('force') === '1' })

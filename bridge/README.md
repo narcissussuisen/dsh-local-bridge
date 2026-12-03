@@ -24,7 +24,11 @@ DSH (@deepseek-ai/dsh-llm-pi-ai, api: openai-completions)
 |---|---|
 | `GET /healthz` | 运行状态（region / 凭据缓存 / 令牌到期 / 模型数 / 今日与累计积分 / 最近额度窗口） |
 | `GET /v1/models` | 当前账号可对话的模型列表（OpenAI 形状，附带上下文窗口、图片/工具能力、计费倍率） |
-| `GET /v1/catalog` | 同上的富元数据版本，供 DSH 插件做模型同步（`hash` 用于判断是否变化） |
+| `GET /v1/catalog` | 同上的富元数据版本（合并 WorkBuddy + 各上游），`hash` 用于判断是否变化 |
+| `GET /v1/providers` | 按引擎分组的模型清单（`providers[]`，含 `header`），DSH 插件按它建 provider 分组 |
+| `GET /v1/upstreams` | 各引擎的配置/健康/模型数（给看板单独调用） |
+| `GET /v1/stats?window=today\|7d\|30d\|all` | 看板汇总：totals / byProvider / byModel / byDay |
+| `GET /dashboard` | 只读用量看板（单文件 `dashboard.html`） |
 | `GET /v1/magpie/quotas` | Magpie 形状的额度快照（`{object:"list",data:[…]}`）+ 本地积分台账 |
 | `GET /v1/magpie/usage?period=1d\|7d\|30d\|all` | 积分/调用/token 汇总，含按模型与按天明细 |
 | `GET /v1/magpie/usage/requests?limit=N` | 最近 N 条逐请求积分记录 |
@@ -300,12 +304,16 @@ start-wb-bridge.cmd
 ```
 
 - 目录：`/v1/models`、`/v1/catalog` 返回 WorkBuddy + 各上游合并后的清单（上游挂了只会单独
-  消失，不会 500），DSH 的模型同步插件 60 秒内自动收进模型列表。
+  消失，不会 500）；`/v1/providers` 是同一份数据按引擎分组，给 DSH 插件用。
+- DSH 里每个引擎是**独立 provider**：WorkBuddy 留在原 provider id，其他引擎是
+  `local-bridge-<引擎>`（如 `local-bridge-qoder`），模型 id 用引擎自己的（`Fast`，不带前缀）。
+  请求靠 `x-bridge-upstream: qoder` 头路由，前缀写法 `qoder/Fast` 仍然兼容，没头没前缀的
+  走 WorkBuddy。
 - 转发：`chatGateway()` 只改 `model` 字段，其余 body 原样转发；SSE 逐行透传（含
   `[DONE]`），直连上游的用量信息照旧记进账本。客户端断开会中断上游请求。
 - 账本：按 provider 分开记，`/v1/stats` 的 `byProvider` 给出各引擎自己的单位（WorkBuddy
   是 credits，magpie 是 usd），旧的 `credits` 总量仍然只算 WorkBuddy；老日档没有
-  provider 字段时按 WorkBuddy 回填。
+  provider 字段时按 WorkBuddy 回填；每条最近的请求还记 `via`（header / prefix / default）。
 - 监控：`/healthz` 带 `upstreams`（每个引擎的 ok / 模型数 / 延迟）与 `providers`；
   `/v1/upstreams` 是同样的数据，给看板单独调用。
 
@@ -336,6 +344,7 @@ token 数是代理按字符估算的（`estimated_tokens: true`），credit 数�
 | 按上游（各引擎自己的单位） | `/v1/stats` 的 `byProvider` + `/v1/upstreams` |
 | 按模型 | `/v1/stats` 的 `byModel` |
 | 上游与健康 | `GET /v1/upstreams` + `GET /healthz` |
+| 流量路径（当前请求走的路 + 最近 50 条的路径构成） | `GET /v1/magpie/usage/requests?limit=50` + `GET /v1/upstreams` |
 | 订阅窗口与积分 | `GET /v1/magpie/quotas` |
 | 最近请求（30 条） | `GET /v1/magpie/usage/requests?limit=30` |
 

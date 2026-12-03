@@ -413,7 +413,7 @@ function usageOf(chunk) {
 }
 
 /** Persist one completed request's cost. Never throws into the chat path. */
-function recordUsage({ requested, upstreamModel, usage: u, started, status, stream, provider = 'workbuddy', unit = null }) {
+function recordUsage({ requested, upstreamModel, usage: u, started, status, stream, provider = 'workbuddy', unit = null, via = null }) {
   try {
     usage.record({
       at: Date.now(),
@@ -421,6 +421,7 @@ function recordUsage({ requested, upstreamModel, usage: u, started, status, stre
       upstreamModel: upstreamModel ?? null,
       provider,
       unit,
+      via,
       credit: u?.credit ?? 0,
       promptTokens: u?.promptTokens ?? 0,
       completionTokens: u?.completionTokens ?? 0,
@@ -448,7 +449,7 @@ function recordUsage({ requested, upstreamModel, usage: u, started, status, stre
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization',
+  'access-control-allow-headers': 'content-type, authorization, x-bridge-upstream',
   'access-control-max-age': '86400',
 }
 const sendJson = (res, status, obj) => {
@@ -848,10 +849,17 @@ async function chat(req, res) {
   res.on('close', () => log(`chat done: model=${requested?.model ?? '?'} in ${Date.now() - started}ms status=${res.statusCode}`))
 
   // A namespaced id (`qoder/...`, `magpie/...`) belongs to a gateway upstream and is
-  // forwarded; every other id keeps the original WorkBuddy path byte for byte.
-  const route = gateways.resolveModel(requested?.model)
+  // forwarded. So does any id behind an explicit `x-bridge-upstream` header — that is
+  // how each DSH provider route (WorkBuddy, Qoder, ...) maps to one engine while
+  // sending that engine's own model ids (`Fast`, not `qoder/Fast`). Everything else
+  // keeps the original WorkBuddy path byte for byte.
+  const explicitUpstream = typeof req.headers['x-bridge-upstream'] === 'string' ? req.headers['x-bridge-upstream'] : ''
+  const route = gateways.resolveModel(requested?.model, undefined, explicitUpstream)
+  if (route.via === 'header-unknown') {
+    return openAIError(res, 400, 'invalid_request_error', `unknown or disabled upstream "${explicitUpstream}"`)
+  }
   if (route.upstream) {
-    log(`chat: provider=${route.provider} upstreamModel=${route.model}`)
+    log(`chat: provider=${route.provider} upstreamModel=${route.model} via=${route.via}`)
     return await chatGateway(req, res, route, raw, requested, wantsStream, started)
   }
 
@@ -1112,7 +1120,7 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
     o.model = route.model
     body = JSON.stringify(o)
   } catch { /* not JSON: forward as-is, the upstream will reject it */ }
-  const rec = (extra) => recordUsage({ requested, provider: route.provider, unit: g.unit, started, stream: wantsStream, ...extra })
+  const rec = (extra) => recordUsage({ requested, provider: route.provider, unit: g.unit, via: route.via, started, stream: wantsStream, ...extra })
 
   // Hanging up in DSH must not leave a paid request running upstream.
   const ac = new AbortController()
@@ -1406,6 +1414,45 @@ const server = createServer(async (req, res) => {
     // the fields pi-ai needs to build a route entry in one pass.
     if (req.method === 'GET' && url.pathname === '/v1/catalog') {
       return sendJson(res, 200, { object: 'catalog', ok: true, ...(await catalogInfo(url.searchParams.get('refresh') === '1')) })
+    }
+    // Split catalog for DSH provider routes: one entry per engine, each carrying that
+    // engine's OWN model ids (`Fast`, not `qoder/Fast`) because the `x-bridge-upstream`
+    // header picks the engine. The model-sync plugin turns every entry into its own
+    // provider group, so the picker shows "WorkBuddy" and "Qoder" separately instead of
+    // one merged list where Qoder's models look like WorkBuddy's.
+    if (req.method === 'GET' && url.pathname === '/v1/providers') {
+      const info = await catalogInfo(url.searchParams.get('refresh') === '1')
+      const toRouteModel = (m, plain) => ({
+        id: plain ? m.upstreamModel : m.id,
+        name: m.name,
+        ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+        ...(m.maxTokens ? { maxTokens: m.maxTokens } : {}),
+        input: Array.isArray(m.input) && m.input.length ? m.input : ['text'],
+        supportsTools: m.supportsTools !== false,
+        description: m.description ?? null,
+      })
+      const providers = [{
+        id: 'workbuddy',
+        displayName: 'WorkBuddy',
+        unit: 'credits',
+        enabled: true,
+        header: null,
+        models: info.models.filter((m) => !m.provider).map((m) => toRouteModel(m, false)),
+      }]
+      for (const g of Object.values(gateways.upstreamConfig())) {
+        if (!g.enabled) continue
+        providers.push({
+          id: g.name,
+          displayName: g.displayName || g.name,
+          unit: g.unit,
+          enabled: true,
+          prefix: g.prefix,
+          header: { name: 'x-bridge-upstream', value: g.name },
+          baseUrl: g.baseUrl,
+          models: info.models.filter((m) => m.provider === g.name).map((m) => toRouteModel(m, true)),
+        })
+      }
+      return sendJson(res, 200, { ok: true, service: 'wb-bridge', generatedAt: new Date().toISOString(), providers })
     }
     // Upstream health for the dashboard: what is configured, what answers right now.
     if (req.method === 'GET' && url.pathname === '/v1/upstreams') {

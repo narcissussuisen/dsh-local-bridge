@@ -7,9 +7,12 @@
  * services the plugin asks for. The test drives `apply()` and then the registered
  * same-origin routes exactly as the Client half would, and asserts that:
  *
- *   - a changed catalog is written through the runtime settings path;
- *   - an identical catalog is a no-op;
- *   - the configEditor fallback is used when settings.mutate refuses;
+ *   - every bridge engine becomes its own provider group (WorkBuddy stays on the
+ *     configured provider id, other engines become `local-bridge-<engine>`);
+ *   - each group carries its own headers, so the bridge can route by header;
+ *   - an identical split is a no-op;
+ *   - a provider group whose engine disappeared is pruned;
+ *   - the settings.mutate fallback is used when no config editor exists;
  *   - the routes refuse a cross-site request;
  *   - `syncModels: false` disables writes.
  */
@@ -18,23 +21,41 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { apply } from './host.js'
 
-const CATALOG = {
+const PROVIDERS = {
   ok: true,
-  hash: 'abc123',
-  fetchedAt: '2026-11-25T00:00:00.000Z',
-  source: 'agent "cli"',
-  error: null,
-  models: [
-    { id: 'hy4std', name: 'Hy4', contextWindow: 960000, maxTokens: 64000, input: ['text', 'image'], reasoningEfforts: { high: 'high' }, credits: 'x0.29 credits' },
-    { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 64000, input: ['text', 'image'], reasoningEfforts: { high: 'high' } },
+  service: 'local-bridge',
+  generatedAt: '2026-11-25T00:00:00.000Z',
+  providers: [
+    {
+      id: 'workbuddy',
+      displayName: 'WorkBuddy',
+      unit: 'credits',
+      enabled: true,
+      header: null,
+      models: [
+        { id: 'hy4std', name: 'Hy4', contextWindow: 960000, maxTokens: 64000, input: ['text', 'image'], supportsTools: true },
+        { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 64000, input: ['text', 'image'], supportsTools: true },
+      ],
+    },
+    {
+      id: 'qoder',
+      displayName: 'Qoder',
+      unit: 'credits',
+      enabled: true,
+      header: { name: 'x-bridge-upstream', value: 'qoder' },
+      models: [
+        { id: 'Fast', name: 'Fast', supportsTools: false },
+        { id: 'Qwen3.8-Max', name: 'Qwen3.8-Max', supportsTools: false },
+      ],
+    },
   ],
 }
 
 async function withBridge(fn) {
   const server = http.createServer((req, res) => {
-    if (req.url.startsWith('/v1/catalog')) {
+    if (req.url.startsWith('/v1/providers')) {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(CATALOG))
+      res.end(JSON.stringify(PROVIDERS))
       return
     }
     res.writeHead(404).end()
@@ -85,29 +106,34 @@ function fakeRes() {
 
 const req = (url, headers = {}) => ({ method: 'GET', url, headers: { host: '127.0.0.1:6914', ...headers } })
 
-const currentConfig = (models) => ({
+const WbModels = [
+  { id: 'hy4std', name: 'Hy4', contextWindow: 960000, maxTokens: 64000, input: ['text', 'image'] },
+  { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 64000, input: ['text', 'image'] },
+]
+const QoderModels = [
+  { id: 'Fast', name: 'Fast', input: ['text'] },
+  { id: 'Qwen3.8-Max', name: 'Qwen3.8-Max', input: ['text'] },
+]
+
+const currentConfig = ({ wb = [{ id: 'stale', name: 'Stale' }], extra = {} } = {}) => ({
   providers: {
     'local-gateway': {
       displayName: 'WorkBuddy',
       api: 'openai-completions',
       baseURL: 'http://127.0.0.1:8791/v1',
       headers: { Authorization: 'Bearer local-gateway-placeholder' },
-      models,
+      models: wb,
     },
+    ...extra,
   },
   compat: { supportsStore: false },
 })
 
-const upToDateModels = () => [
-  { id: 'hy4std', name: 'Hy4', contextWindow: 960000, maxTokens: 64000, input: ['text', 'image'], reasoningEfforts: { high: 'high' } },
-  { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1000000, maxTokens: 64000, input: ['text', 'image'], reasoningEfforts: { high: 'high' } },
-]
-
-test('sync writes the bridge catalog through configEditor.edit', async () => {
+test('sync writes one provider group per bridge engine through configEditor.edit', async () => {
   await withBridge(async (base) => {
     const edits = []
     const editor = {
-      entries: () => [{ options: { id: 'llm-pi-ai', config: currentConfig([{ id: 'stale', name: 'Stale' }]) } }],
+      entries: () => [{ options: { id: 'llm-pi-ai', config: currentConfig() } }],
       edit: async (entry, change) => { edits.push(change(entry.options.config, {})) },
     }
     const { ctx, routes } = fakeCtx({ settings: { mutate: async () => { throw new Error('should not be used') } }, editor })
@@ -120,40 +146,95 @@ test('sync writes the bridge catalog through configEditor.edit', async () => {
     assert.equal(typeof body.syncedAt, 'string')
 
     assert.equal(edits.length, 1)
-    const written = edits[0].providers['local-gateway'].models
-    assert.deepEqual(written.map((m) => m.id), ['hy4std', 'glm-5.3'])
-    assert.equal(written[0].contextWindow, 960000)
-    assert.deepEqual(written[0].reasoningEfforts, { high: 'high' })
-    assert.equal(edits[0].providers['local-gateway'].displayName, 'WorkBuddy')
+    const written = edits[0].providers
+
+    // WorkBuddy keeps the configured provider id and its own models.
+    assert.deepEqual(written['local-gateway'].models.map((m) => m.id), ['hy4std', 'glm-5.3'])
+    assert.equal(written['local-gateway'].displayName, 'WorkBuddy')
+    assert.deepEqual(written['local-gateway'].headers, { Authorization: 'Bearer local-gateway-placeholder' })
+
+    // Qoder is its own group, with the routing header the bridge needs.
+    const qoder = written['local-bridge-qoder']
+    assert.ok(qoder, 'qoder group written')
+    assert.equal(qoder.displayName, 'Qoder')
+    assert.equal(qoder.api, 'openai-completions')
+    assert.equal(qoder.baseURL, base + '/v1')
+    assert.deepEqual(qoder.models.map((m) => m.id), ['Fast', 'Qwen3.8-Max'])
+    assert.equal(qoder.headers.Authorization, 'Bearer local-gateway-placeholder')
+    assert.equal(qoder.headers['x-bridge-upstream'], 'qoder')
+    assert.equal(edits[0].compat.supportsStore, false)
   })
 })
 
-test('an identical catalog does not write anything', async () => {
+test('an identical engine split does not write anything', async () => {
   await withBridge(async (base) => {
     let writes = 0
-    const settings = { mutate: async () => { writes++ } }
     const editor = {
-      entries: () => [{ options: { id: 'llm-pi-ai', config: currentConfig(upToDateModels()) } }],
+      entries: () => [{
+        options: {
+          id: 'llm-pi-ai',
+          config: currentConfig({
+            wb: WbModels,
+            extra: {
+              'local-bridge-qoder': {
+                displayName: 'Qoder',
+                api: 'openai-completions',
+                baseURL: base + '/v1',
+                headers: { Authorization: 'Bearer local-gateway-placeholder', 'x-bridge-upstream': 'qoder' },
+                models: QoderModels,
+              },
+            },
+          }),
+        },
+      }],
       edit: async () => { writes++ },
     }
-    const { ctx, routes } = fakeCtx({ settings, editor })
+    const { ctx, routes } = fakeCtx({ editor })
     apply(ctx, { baseURL: base, syncModels: true })
     await routes.get('/local-bridge/sync').handler(req('/local-bridge/sync'), fakeRes())
     assert.equal(writes, 0)
   })
 })
 
+test('an engine that disappeared from the bridge is pruned from the picker', async () => {
+  await withBridge(async (base) => {
+    const edits = []
+    const editor = {
+      entries: () => [{
+        options: {
+          id: 'llm-pi-ai',
+          config: currentConfig({ wb: WbModels, extra: { 'local-bridge-dead': { displayName: 'Dead', models: [{ id: 'x', name: 'x' }] } } }),
+        },
+      }],
+      edit: async (entry, change) => { edits.push(change(entry.options.config, {})) },
+    }
+    const { ctx, routes } = fakeCtx({ editor })
+    apply(ctx, { baseURL: base, syncModels: true })
+    await routes.get('/local-bridge/sync').handler(req('/local-bridge/sync'), fakeRes())
+    assert.equal(edits.length, 1)
+    assert.equal(edits[0].providers['local-bridge-dead'], undefined)
+    assert.ok(edits[0].providers['local-bridge-qoder'])
+  })
+})
+
 test('falls back to settings.mutate when there is no config editor', async () => {
   await withBridge(async (base) => {
     const writes = []
-    const settings = { mutate: async (ns, ops) => { writes.push({ ns, ops }) } }
+    const settings = {
+      get: (ns) => (ns === 'llm-pi-ai' ? { providers: { 'local-gateway': { models: [] } } } : undefined),
+      mutate: async (ns, ops) => { writes.push({ ns, ops }) },
+    }
     const { ctx, routes } = fakeCtx({ settings })
     apply(ctx, { baseURL: base, syncModels: true })
     await routes.get('/local-bridge/sync').handler(req('/local-bridge/sync'), fakeRes())
     assert.equal(writes.length, 1)
     assert.equal(writes[0].ns, 'llm-pi-ai')
-    assert.deepEqual(writes[0].ops[0].path, ['providers', 'local-gateway', 'models'])
-    assert.deepEqual(writes[0].ops[0].value.map((m) => m.id), ['hy4std', 'glm-5.3'])
+    const byPath = new Map(writes[0].ops.map((op) => [op.path.join('.'), op.value]))
+    assert.deepEqual(byPath.get('providers.local-gateway.models').map((m) => m.id), ['hy4std', 'glm-5.3'])
+    const qoder = byPath.get('providers.local-bridge-qoder')
+    assert.ok(qoder)
+    assert.equal(qoder.headers['x-bridge-upstream'], 'qoder')
+    assert.deepEqual(qoder.models.map((m) => m.id), ['Fast', 'Qwen3.8-Max'])
   })
 })
 
@@ -177,7 +258,7 @@ test('sync is skipped when syncModels is false', async () => {
   await withBridge(async (base) => {
     let touched = 0
     const settings = { mutate: async () => { touched++ } }
-    const editor = { entries: () => [{ options: { id: 'llm-pi-ai', config: currentConfig([]) } }] }
+    const editor = { entries: () => [{ options: { id: 'llm-pi-ai', config: currentConfig({ wb: [] }) } }] }
     const { ctx, routes } = fakeCtx({ settings, editor })
     apply(ctx, { baseURL: base, syncModels: false })
     const res = fakeRes()

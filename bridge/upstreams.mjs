@@ -30,6 +30,7 @@ const DEFAULT_UPSTREAMS = {
   // OpenAI chat and reads the per-request credit number it returns.
   qoder: {
     kind: 'openai',
+    displayName: 'Qoder',
     baseUrl: 'http://127.0.0.1:8317/v1',
     prefix: 'qoder/',
     unit: 'credits',
@@ -39,6 +40,7 @@ const DEFAULT_UPSTREAMS = {
   // is not Magpie must not be mistaken for one (health reports what answered).
   magpie: {
     kind: 'openai',
+    displayName: 'Magpie',
     baseUrl: 'http://127.0.0.1:3425/v1',
     prefix: 'magpie/',
     unit: 'usd',
@@ -69,18 +71,37 @@ export function upstreamConfig() {
 
 /**
  * Which upstream owns a model id, and the id that upstream expects.
- * Unknown prefixes (including WorkBuddy's own ids) resolve to workbuddy unchanged.
+ *
+ * Two ways to choose. An explicit upstream id (the `x-bridge-upstream` header, used
+ * when every DSH provider route maps to one engine and sends raw model ids) wins;
+ * otherwise the id's prefix decides (`qoder/Fast`). An id with no known prefix stays
+ * WorkBuddy's, so every older DSH route keeps working unchanged.
+ *
+ * `via` records why the route was chosen, so the dashboard can show the real path
+ * (`header` / `prefix` / `default`) instead of guessing from the model name.
  */
-export function resolveModel(modelId, upstreams = upstreamConfig()) {
-  const id = typeof modelId === 'string' ? modelId : ''
+export function resolveModel(modelId, upstreams = upstreamConfig(), explicitId = '') {
+  const id = typeof modelId === 'string' ? modelId.trim() : ''
+  const explicit = typeof explicitId === 'string' ? explicitId.trim() : ''
+  if (explicit) {
+    const g = upstreams[explicit]
+    if (g && g.enabled) {
+      const model = g.prefix && id.startsWith(g.prefix) ? id.slice(g.prefix.length) : id
+      return { provider: g.name, upstream: g, model, via: 'header' }
+    }
+    // An explicit engine that is missing or switched off must not fall back to
+    // WorkBuddy: that would spend the wrong account for a silently wrong request.
+    return { provider: explicit, upstream: null, model: id, via: 'header-unknown' }
+  }
   let best = null
   for (const g of Object.values(upstreams)) {
     if (!g.enabled) continue
+    if (!g.prefix) continue
     if (!id.startsWith(g.prefix)) continue
     if (!best || g.prefix.length > best.prefix.length) best = g
   }
-  if (!best) return { provider: 'workbuddy', upstream: null, model: id }
-  return { provider: best.name, upstream: best, model: id.slice(best.prefix.length) }
+  if (!best) return { provider: 'workbuddy', upstream: null, model: id, via: 'default' }
+  return { provider: best.name, upstream: best, model: id.slice(best.prefix.length), via: 'prefix' }
 }
 
 const modelCache = new Map() // name -> { at, models, error }

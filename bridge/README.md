@@ -284,6 +284,46 @@ start-wb-bridge.cmd
 命令行参数 → 环境变量 → `config.json` → 运行时推导的默认值。
 把 `config.example.json` 复制成 `config.json` 即可覆盖；后者已被 `.gitignore` 排除。
 
+### 多个上游（Qoder / Magpie）
+
+桥除了 WorkBuddy，还能把别的 OpenAI 兼容网关挂到同一个端口后面。模型名带前缀：
+`qoder/Fast`、`magpie/<provider>/<model>`，没有前缀的一律走 WorkBuddy（老模型名不受影响）。
+路由逻辑在 `upstreams.mjs`，改的是 `config.json` 的 `upstreams`：
+
+```json
+{
+  "upstreams": {
+    "qoder":  { "baseUrl": "http://127.0.0.1:8317/v1", "prefix": "qoder/",  "unit": "credits", "enabled": true },
+    "magpie": { "baseUrl": "http://127.0.0.1:3425/v1", "prefix": "magpie/", "unit": "usd",     "enabled": false }
+  }
+}
+```
+
+- 目录：`/v1/models`、`/v1/catalog` 返回 WorkBuddy + 各上游合并后的清单（上游挂了只会单独
+  消失，不会 500），DSH 的模型同步插件 60 秒内自动收进模型列表。
+- 转发：`chatGateway()` 只改 `model` 字段，其余 body 原样转发；SSE 逐行透传（含
+  `[DONE]`），直连上游的用量信息照旧记进账本。客户端断开会中断上游请求。
+- 账本：按 provider 分开记，`/v1/stats` 的 `byProvider` 给出各引擎自己的单位（WorkBuddy
+  是 credits，magpie 是 usd），旧的 `credits` 总量仍然只算 WorkBuddy；老日档没有
+  provider 字段时按 WorkBuddy 回填。
+- 监控：`/healthz` 带 `upstreams`（每个引擎的 ok / 模型数 / 延迟）与 `providers`；
+  `/v1/upstreams` 是同样的数据，给看板单独调用。
+
+**Qoder 接入（一次性，需要用户本人在浏览器确认设备码）**
+
+```powershell
+git clone https://github.com/2151649856sjs-create/qoder-proxy
+cd qoder-proxy; npm install
+node node_modules\@qodercn-ai\qodercn-agent-sdk\dist\_worker\qoder-worker-runtime.obf.mjs login
+node server.mjs      # 127.0.0.1:8317；README 写的 `npx qodercn` 在 npm 上不存在
+```
+
+登录态存在系统凭据管理器里（`qoder-cli-cn-oauth`），重启代理不用重新登录。
+
+**已知限制**：qoder-proxy 不转发 function calling（上游 SDK 固定 `allowedTools: []`），
+所以 `qoder/*` 模型在 DSH 里只能纯对话，agent 的工具调用不会被上游看到；返回的
+token 数是代理按字符估算的（`estimated_tokens: true`），credit 数是 Qoder 自己扣的。
+
 ## 接入 DSH
 
 DSH 的 `dsh-base` 默认已挂载 `@deepseek-ai/dsh-llm-pi-ai`（`id: llm-pi-ai`，无

@@ -54,6 +54,10 @@ const emptyDay = (date) => ({
   cachedTokens: 0,
   errors: 0,
   byModel: {},
+  // Per-upstream split: `credits` above keeps meaning WorkBuddy credits so old
+  // consumers and existing day files stay comparable; each engine's own unit is
+  // kept here instead of being added into a total that would mix units.
+  byProvider: {},
 })
 
 function addNumber(obj, key, value) {
@@ -63,16 +67,29 @@ function addNumber(obj, key, value) {
 
 /** Merge one request into a day aggregate (pure; also used by tests). */
 export function foldRequest(day, entry) {
+  const provider = typeof entry.provider === 'string' && entry.provider ? entry.provider : 'workbuddy'
   day.requests += 1
   if (entry.status && entry.status >= 400) day.errors += 1
-  addNumber(day, 'credits', entry.credit)
+  // Only WorkBuddy's own credits go into the legacy `credits` total: Qoder reports
+  // credits through qoder-proxy and Magpie reports dollars, and adding those together
+  // would make the existing badge name a number that is not any one unit.
+  if (provider === 'workbuddy') addNumber(day, 'credits', entry.credit)
   addNumber(day, 'promptTokens', entry.promptTokens)
   addNumber(day, 'completionTokens', entry.completionTokens)
   addNumber(day, 'totalTokens', entry.totalTokens)
   addNumber(day, 'reasoningTokens', entry.reasoningTokens)
   addNumber(day, 'cachedTokens', entry.cachedTokens)
-  const id = entry.model || '(unknown)'
-  const m = (day.byModel[id] ??= { requests: 0, credits: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 })
+  day.byProvider ??= {}
+  const p = (day.byProvider[provider] ??= { requests: 0, credits: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, unit: entry.unit ?? (provider === 'workbuddy' ? 'credits' : null) })
+  p.requests += 1
+  addNumber(p, 'credits', entry.credit)
+  for (const k of ['promptTokens', 'completionTokens', 'totalTokens']) addNumber(p, k, entry[k])
+  p.credits = roundCredit(p.credits)
+  // Keep model keys unambiguous across engines: two providers can both serve a model
+  // called `Fast`, and merging those rows would hide which upstream was used.
+  const rawId = entry.model || '(unknown)'
+  const id = provider === 'workbuddy' ? rawId : `${provider}/${rawId}`
+  const m = (day.byModel[id] ??= { requests: 0, credits: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, provider })
   m.requests += 1
   addNumber(m, 'credits', entry.credit)
   addNumber(m, 'promptTokens', entry.promptTokens)
@@ -97,6 +114,7 @@ export function summarize(days, sinceMs) {
     cachedTokens: 0,
     errors: 0,
     byModel: {},
+    byProvider: {},
     byDay: [],
   }
   for (const day of days) {
@@ -111,10 +129,23 @@ export function summarize(days, sinceMs) {
       target.requests += m.requests ?? 0
       for (const k of ['credits', 'promptTokens', 'completionTokens', 'totalTokens']) addNumber(target, k, m[k])
     }
+    // Day files written before the per-provider split existed have no byProvider: their
+    // whole day was WorkBuddy, so fold it into that bucket instead of reporting a
+    // dashboard row that silently disappears after an upgrade.
+    const bp = day.byProvider && Object.keys(day.byProvider).length
+      ? day.byProvider
+      : { workbuddy: { requests: day.requests, credits: day.credits, promptTokens: day.promptTokens, completionTokens: day.completionTokens, totalTokens: day.totalTokens, unit: 'credits' } }
+    for (const [name, p] of Object.entries(bp)) {
+      const target = (out.byProvider[name] ??= { requests: 0, credits: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, unit: p.unit ?? null })
+      target.requests += p.requests ?? 0
+      for (const k of ['credits', 'promptTokens', 'completionTokens', 'totalTokens']) addNumber(target, k, p[k])
+      if (p.unit) target.unit = p.unit
+    }
     out.byDay.push({ date: day.date, requests: day.requests, credits: roundCredit(day.credits) })
   }
   out.credits = roundCredit(out.credits)
   for (const m of Object.values(out.byModel)) m.credits = roundCredit(m.credits)
+  for (const p of Object.values(out.byProvider)) p.credits = roundCredit(p.credits)
   out.byDay.sort((a, b) => (a.date < b.date ? -1 : 1))
   return out
 }
@@ -205,6 +236,8 @@ export class UsageStore {
         at: new Date(at).toISOString(),
         model: entry.model ?? null,
         upstreamModel: entry.upstreamModel ?? null,
+        provider: entry.provider ?? 'workbuddy',
+        unit: entry.unit ?? null,
         credit: roundCredit(entry.credit),
         promptTokens: Number(entry.promptTokens) || 0,
         completionTokens: Number(entry.completionTokens) || 0,

@@ -26,6 +26,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { renameTool, TOOL_RENAME } from './tool-rename.mjs'
 import { UsageStore, roundCredit } from './usage-store.mjs'
+import * as gateways from './upstreams.mjs'
 
 const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url))
 
@@ -412,12 +413,14 @@ function usageOf(chunk) {
 }
 
 /** Persist one completed request's cost. Never throws into the chat path. */
-function recordUsage({ requested, upstreamModel, usage: u, started, status, stream }) {
+function recordUsage({ requested, upstreamModel, usage: u, started, status, stream, provider = 'workbuddy', unit = null }) {
   try {
     usage.record({
       at: Date.now(),
-      model: requested?.model ?? upstreamModel ?? null,
+      model: provider === 'workbuddy' ? requested?.model ?? upstreamModel ?? null : upstreamModel ?? requested?.model ?? null,
       upstreamModel: upstreamModel ?? null,
+      provider,
+      unit,
       credit: u?.credit ?? 0,
       promptTokens: u?.promptTokens ?? 0,
       completionTokens: u?.completionTokens ?? 0,
@@ -844,6 +847,14 @@ async function chat(req, res) {
   const started = Date.now()
   res.on('close', () => log(`chat done: model=${requested?.model ?? '?'} in ${Date.now() - started}ms status=${res.statusCode}`))
 
+  // A namespaced id (`qoder/...`, `magpie/...`) belongs to a gateway upstream and is
+  // forwarded; every other id keeps the original WorkBuddy path byte for byte.
+  const route = gateways.resolveModel(requested?.model)
+  if (route.upstream) {
+    log(`chat: provider=${route.provider} upstreamModel=${route.model}`)
+    return await chatGateway(req, res, route, raw, requested, wantsStream, started)
+  }
+
   const prepared = prepareBody(raw)
 
   // Built from the ORIGINAL request so `mcp__github__x` aliases reverse correctly even
@@ -1069,20 +1080,144 @@ async function chat(req, res) {
   })
 }
 
+// ---------------------------------------------------------------- gateway upstreams
+// Qoder (through qoder-proxy) and Magpie already speak OpenAI chat, so this path is a
+// forwarder, not an adapter: no credential unlock, no fingerprint scrubbing, no tool
+// renaming, no body-shape retries — the upstream process owns all of that. What this
+// side still does is (a) route the namespaced model id, (b) pass SSE through unchanged,
+// and (c) read the cost the upstream reports so every engine lands in one ledger.
+
+/** Map an OpenAI-shaped `usage` object onto the ledger's credit shape. */
+function gatewayUsage(u) {
+  const o = u && typeof u === 'object' ? u : {}
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+  return {
+    credit: roundCredit(num(o.qoder_credits ?? o.credit ?? o.cost)),
+    promptTokens: num(o.prompt_tokens),
+    completionTokens: num(o.completion_tokens),
+    totalTokens: num(o.total_tokens) || num(o.prompt_tokens) + num(o.completion_tokens),
+    cachedTokens: num(o.prompt_cache_hit_tokens ?? o.cached_tokens ?? o.prompt_tokens_details?.cached_tokens),
+    reasoningTokens: num(o.completion_tokens_details?.reasoning_tokens),
+    quota: null,
+    estimated: Boolean(o.estimated_tokens),
+  }
+}
+
+async function chatGateway(req, res, route, raw, requested, wantsStream, started) {
+  const { upstream: g } = route
+  // Only the model id is rewritten; the gateway resolves the rest of the body itself.
+  let body = raw
+  try {
+    const o = JSON.parse(raw)
+    o.model = route.model
+    body = JSON.stringify(o)
+  } catch { /* not JSON: forward as-is, the upstream will reject it */ }
+  const rec = (extra) => recordUsage({ requested, provider: route.provider, unit: g.unit, started, stream: wantsStream, ...extra })
+
+  // Hanging up in DSH must not leave a paid request running upstream.
+  const ac = new AbortController()
+  res.on('close', () => { try { ac.abort() } catch { /* already gone */ } })
+
+  let r
+  try {
+    r = await gateways.forwardChat(g, body, { signal: ac.signal })
+  } catch (e) {
+    rec({ upstreamModel: route.model, usage: null, status: 499 })
+    if (res.writableEnded) return
+    return openAIError(res, 502, 'upstream_error', `${route.provider} unreachable: ${String(e?.message ?? e)}`)
+  }
+  if (!r.ok) {
+    const text = await r.text().catch(() => '')
+    rec({ upstreamModel: route.model, usage: null, status: r.status })
+    log(`  gateway ${route.provider} ${r.status}: ${text.slice(0, 200)}`)
+    return openAIError(res, r.status, 'upstream_error', `${route.provider}: ${text.slice(0, 300)}`)
+  }
+
+  if (wantsStream) {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+      ...CORS_HEADERS,
+    })
+    const reader = r.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let lastUsage = null
+    let upstreamModel = route.model
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let nl
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, nl).replace(/\r$/, '')
+          buffer = buffer.slice(nl + 1)
+          if (line.startsWith('data:')) {
+            const payload = line.slice(5).trim()
+            if (payload && payload !== '[DONE]') {
+              try {
+                const chunk = JSON.parse(payload)
+                if (chunk.usage) lastUsage = gatewayUsage(chunk.usage)
+                if (typeof chunk.model === 'string' && chunk.model) upstreamModel = chunk.model
+              } catch { /* not JSON — forward it anyway */ }
+            }
+          }
+          res.write(line + '\n')
+        }
+      }
+    } catch (e) {
+      res.write(`data: ${JSON.stringify({ error: { message: String(e?.message ?? e), type: 'stream_interrupted' } })}\n\n`)
+    } finally {
+      if (buffer.trim()) res.write(buffer)
+      res.end()
+      rec({ upstreamModel, usage: lastUsage, status: 200 })
+    }
+    return
+  }
+
+  let j
+  try {
+    j = await r.json()
+  } catch (e) {
+    rec({ upstreamModel: route.model, usage: null, status: 502 })
+    return openAIError(res, 502, 'upstream_error', `${route.provider}: unreadable reply`)
+  }
+  rec({ upstreamModel: typeof j?.model === 'string' && j.model ? j.model : route.model, usage: gatewayUsage(j?.usage), status: 200 })
+  return sendJson(res, 200, j)
+}
+
 // ---------------------------------------------------------------- reporting
 // Shapes here are deliberately stable and small: the DSH badge polls them every
 // minute, and anything that reads them may be a plugin this bridge does not control.
 const iso = (at) => (at ? new Date(at).toISOString() : null)
 
-function catalogInfo() {
+async function mergedCatalog(force = false) {
+  let wb = { models: [], hash: null, at: 0, source: null, error: null }
+  try {
+    wb = await loadCatalog(force)
+  } catch (e) {
+    // A dead WorkBuddy app (or a logged-out credential) must not hide the upstreams:
+    // publish whatever roster is cached and let the gateway half answer.
+    wb = { ...catalog, error: String(e?.message ?? e ?? 'workbuddy catalog unavailable') }
+  }
+  const gw = await gateways.allUpstreamModels({ force })
+  return { wb, gw, models: [...wb.models, ...gw.models] }
+}
+
+async function catalogInfo(force = false) {
+  const { wb, gw, models } = await mergedCatalog(force)
   return {
-    hash: catalog.hash,
-    fetchedAt: iso(catalog.at),
-    ageMs: catalog.at ? Date.now() - catalog.at : null,
-    stale: !catalog.at || Date.now() - catalog.at > CATALOG_TTL_MS,
-    source: catalog.source,
-    error: catalog.error,
-    models: catalog.models,
+    hash: wb.hash,
+    fetchedAt: iso(wb.at),
+    ageMs: wb.at ? Date.now() - wb.at : null,
+    stale: !wb.at || Date.now() - wb.at > CATALOG_TTL_MS,
+    source: wb.source,
+    error: wb.error,
+    models,
+    upstreams: gw.upstreams,
   }
 }
 
@@ -1176,6 +1311,7 @@ function usageReport(period = '30d') {
       cachedTokens: s.cachedTokens,
     },
     byModel,
+    byProvider: s.byProvider,
     byDay: s.byDay,
     quota: usage.quotaState(),
     catalog: { models: catalog.models.length, hash: catalog.hash, fetchedAt: iso(catalog.at) },
@@ -1198,6 +1334,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/')) {
       const c = credential
       const q = usage.quotaState()
+      const uh = await gateways.allUpstreamHealth()
       return sendJson(res, 200, {
         ok: true,
         service: 'wb-bridge',
@@ -1206,6 +1343,9 @@ const server = createServer(async (req, res) => {
         credentialCached: Boolean(c),
         expiresAt: c?.expiresAt ? new Date(c.expiresAt).toISOString() : null,
         models: catalog.models.length,
+        upstreamModels: (uh.upstreams ?? []).reduce((n, u) => n + (u.models ?? 0), 0),
+        providers: ['workbuddy', ...(uh.upstreams ?? []).filter((u) => u.enabled).map((u) => u.name)],
+        upstreams: uh.upstreams,
         catalogHash: catalog.hash,
         catalogAt: iso(catalog.at),
         catalogError: catalog.error,
@@ -1218,33 +1358,53 @@ const server = createServer(async (req, res) => {
       })
     }
     if (req.method === 'GET' && url.pathname === '/v1/models') {
-      const c = await loadCatalog(url.searchParams.get('refresh') === '1')
+      const { wb, gw, models } = await mergedCatalog(url.searchParams.get('refresh') === '1')
       return sendJson(res, 200, {
         object: 'list',
-        data: c.models.map((m) => ({
+        data: models.map((m) => ({
           id: m.id,
           object: 'model',
           created: 0,
-          owned_by: 'workbuddy',
+          owned_by: m.provider ?? 'workbuddy',
           name: m.name,
           ...(m.contextWindow ? { context_length: m.contextWindow } : {}),
           ...(m.maxTokens ? { max_output_tokens: m.maxTokens } : {}),
           input_modalities: m.input,
-          x_workbuddy: {
-            credits: m.credits,
-            supportsTools: m.supportsTools,
-            relatedModels: m.relatedModels,
-            description: m.description,
-          },
+          ...(m.provider
+            ? { x_upstream: { provider: m.provider, unit: m.unit ?? null, model: m.upstreamModel } }
+            : {
+                x_workbuddy: {
+                  credits: m.credits,
+                  supportsTools: m.supportsTools,
+                  relatedModels: m.relatedModels,
+                  description: m.description,
+                },
+              }),
         })),
-        x_catalog: { hash: c.hash, fetchedAt: iso(c.at), source: c.source, error: c.error, ttlMs: CATALOG_TTL_MS },
+        x_catalog: {
+          hash: wb.hash,
+          fetchedAt: iso(wb.at),
+          source: wb.source,
+          error: wb.error,
+          ttlMs: CATALOG_TTL_MS,
+          upstreams: gw.upstreams,
+        },
       })
     }
     // Richer catalog for the DSH model-sync plugin: everything /v1/models carries plus
     // the fields pi-ai needs to build a route entry in one pass.
     if (req.method === 'GET' && url.pathname === '/v1/catalog') {
-      await loadCatalog(url.searchParams.get('refresh') === '1')
-      return sendJson(res, 200, { object: 'catalog', ok: true, ...catalogInfo() })
+      return sendJson(res, 200, { object: 'catalog', ok: true, ...(await catalogInfo(url.searchParams.get('refresh') === '1')) })
+    }
+    // Upstream health for the dashboard: what is configured, what answers right now.
+    if (req.method === 'GET' && url.pathname === '/v1/upstreams') {
+      const h = await gateways.allUpstreamHealth()
+      return sendJson(res, 200, { ok: true, service: 'wb-bridge', generatedAt: new Date().toISOString(), upstreams: h.upstreams })
+    }
+    // Unified ledger across engines (dashboard source). Units stay per provider:
+    // WorkBuddy prices in credits, gateways report whatever their upstream reports.
+    if (req.method === 'GET' && url.pathname === '/v1/stats') {
+      return sendJson(res, 200, usageReport(url.searchParams.get('window') ?? url.searchParams.get('period') ?? '30d'))
     }
     // Magpie-compatible quota snapshot: WorkBuddy subscription windows + the local
     // credit ledger (per request, per model, today/7d/30d/all).

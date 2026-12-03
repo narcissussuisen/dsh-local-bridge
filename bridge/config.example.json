@@ -19,5 +19,21 @@
   "reportsDir": null,
 
   "_logPath": "Where the bridge appends its stdout log. Default: <bridge dir>/bridge-stdout.log",
-  "logPath": null
+  "logPath": null,
+
+  "_upstreams": "Other OpenAI-compatible engines served behind the same endpoint, each under its own model prefix. Defaults: qoder at 127.0.0.1:8317 (qoder/, credits) and magpie at 127.0.0.1:3425 (magpie/, usd, disabled until magpie runs).",
+  "upstreams": {
+    "qoder": {
+      "baseUrl": "http://127.0.0.1:8317/v1",
+      "prefix": "qoder/",
+      "unit": "credits",
+      "enabled": true
+    },
+    "magpie": {
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "prefix": "magpie/",
+      "unit": "usd",
+      "enabled": false
+    }
+  }
 }

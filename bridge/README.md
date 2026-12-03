@@ -324,6 +324,24 @@ node server.mjs      # 127.0.0.1:8317；README 写的 `npx qodercn` 在 npm 上�
 所以 `qoder/*` 模型在 DSH 里只能纯对话，agent 的工具调用不会被上游看到；返回的
 token 数是代理按字符估算的（`estimated_tokens: true`），credit 数是 Qoder 自己扣的。
 
+## 用量看板
+
+桥自带一个只读看板：<http://127.0.0.1:8791/dashboard>。纯静态单文件
+（`dashboard.html`，没有 npm 依赖和构建步骤），由桥自己提供，所以同源读下面这些接口：
+
+| 区块 | 数据源 |
+|---|---|
+| 请求数 / 积分 / tokens / 缓存命中 / 平均耗时 | `GET /v1/stats?window=today\|7d\|30d\|all` |
+| 每日请求柱状图 + 积分折线 | `/v1/stats` 的 `byDay` |
+| 按上游（各引擎自己的单位） | `/v1/stats` 的 `byProvider` + `/v1/upstreams` |
+| 按模型 | `/v1/stats` 的 `byModel` |
+| 上游与健康 | `GET /v1/upstreams` + `GET /healthz` |
+| 订阅窗口与积分 | `GET /v1/magpie/quotas` |
+| 最近请求（30 条） | `GET /v1/magpie/usage/requests?limit=30` |
+
+默认每 15 秒自动刷新，可切「今日 / 近 7 天 / 近 30 天 / 全部」。没有写操作，也没
+有鉴权：桥只监听 `127.0.0.1`，和聊天接口同一安全边界。
+
 ## 接入 DSH
 
 DSH 的 `dsh-base` 默认已挂载 `@deepseek-ai/dsh-llm-pi-ai`（`id: llm-pi-ai`，无

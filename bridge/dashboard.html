@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Local Bridge · 用量看板</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1b212b; --line: #262d38;
+    --fg: #e6edf3; --muted: #8b949e; --dim: #5b6472;
+    --wb: #6ea8fe; --qoder: #a78bfa; --magpie: #3ddc97; --bad: #f47067; --warn: #d29922;
+    --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+  a { color: var(--wb); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #131821, #0e1116); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 15px; margin: 0; letter-spacing: .2px; white-space: nowrap; }
+  header .sub { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  @media (max-width: 1180px) { header .sub { display: none; } }
+  header .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .dot.ok { background: var(--magpie); box-shadow: 0 0 6px var(--magpie); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 6px var(--bad); }
+  select, button { background: var(--panel2); color: var(--fg); border: 1px solid var(--line); border-radius: 7px; padding: 5px 9px; font-size: 12px; cursor: pointer; }
+  button:hover, select:hover { border-color: #3a4454; }
+  main { padding: 18px 22px 40px; max-width: 1280px; margin: 0 auto; }
+  .grid { display: grid; gap: 12px; }
+  .kpis { grid-template-columns: repeat(6, 1fr); }
+  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 640px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .6px; }
+  .kpi .value { font: 600 22px/1.3 var(--mono); margin-top: 6px; }
+  .kpi .hint { color: var(--dim); font-size: 11px; margin-top: 2px; min-height: 15px; }
+  h2 { font-size: 13px; margin: 22px 0 10px; color: var(--fg); font-weight: 600; }
+  h2 small { color: var(--dim); font-weight: 400; margin-left: 8px; }
+  .two { grid-template-columns: 2fr 1fr; align-items: start; }
+  @media (max-width: 980px) { .two { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 6px 8px; border-bottom: 1px solid #1d232c; white-space: nowrap; }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  tr:hover td { background: #141a22; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); background: var(--panel2); }
+  .tag.wb { color: var(--wb); border-color: #2c4a78; }
+  .tag.qoder { color: var(--qoder); border-color: #4c3d78; }
+  .tag.magpie { color: var(--magpie); border-color: #2c5f4b; }
+  .tag.err { color: var(--bad); border-color: #6b2a28; }
+  .up { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 980px) { .up { grid-template-columns: 1fr; } }
+  .up .head { display: flex; align-items: center; gap: 8px; }
+  .up .meta { color: var(--dim); font-size: 11px; margin-top: 4px; word-break: break-all; }
+  .up .nums { display: flex; gap: 18px; margin-top: 10px; }
+  .up .nums div { font: 600 16px/1.2 var(--mono); }
+  .up .nums span { display: block; font: 400 11px var(--mono); color: var(--dim); margin-top: 2px; }
+  .bar { height: 6px; border-radius: 3px; background: #202733; overflow: hidden; min-width: 40px; }
+  .bar > i { display: block; height: 100%; background: var(--wb); border-radius: 3px; }
+  .chartbox { padding: 8px 4px 0; }
+  svg text { fill: var(--dim); font-size: 10px; font-family: var(--mono); }
+  .foot { margin-top: 26px; color: var(--dim); font-size: 11px; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .empty { color: var(--dim); text-align: center; padding: 18px 0; font-size: 12px; }
+  .err { color: var(--bad); }
+  .linkbtn { background: none; border: none; color: var(--wb); padding: 0; font-size: 12px; }
+  #toast { position: fixed; right: 18px; bottom: 18px; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; font-size: 12px; color: var(--muted); opacity: 0; transition: opacity .25s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Local Bridge</h1>
+  <span class="sub">WorkBuddy · Qoder · Magpie 统一用量看板</span>
+  <span class="spacer"></span>
+  <span class="pill"><i class="dot" id="health-dot"></i><span id="health-text">检测中…</span></span>
+  <select id="window">
+    <option value="today">今日</option>
+    <option value="7d">近 7 天</option>
+    <option value="30d" selected>近 30 天</option>
+    <option value="all">全部</option>
+  </select>
+  <select id="refresh">
+    <option value="0">手动刷新</option>
+    <option value="15" selected>15 秒</option>
+    <option value="60">60 秒</option>
+  </select>
+  <button id="reload">刷新</button>
+  <span class="pill" id="genat">—</span>
+</header>
+
+<main>
+  <div class="grid kpis" id="kpis"></div>
+
+  <h2>每日请求与积分 <small id="trend-note"></small></h2>
+  <div class="card chartbox" id="trend"></div>
+
+  <div class="grid two">
+    <div>
+      <h2>按上游（各引擎自己的单位）</h2>
+      <div class="card" style="padding: 6px 10px"><table id="providers"><tbody><tr><td class="empty">加载中…</td></tr></tbody></table></div>
+    </div>
+    <div>
+      <h2>按模型 <small>按请求数排序</small></h2>
+      <div class="card" style="padding: 6px 10px"><table id="models"><tbody><tr><td class="empty">加载中…</td></tr></tbody></table></div>
+    </div>
+  </div>
+
+  <h2>上游与健康</h2>
+  <div class="grid up" id="upstreams"></div>
+
+  <h2>订阅窗口与积分 <small>WorkBuddy 计量窗口（Magpie 兼容格式）</small></h2>
+  <div class="grid up" id="quotas"></div>
+
+  <h2>最近请求 <small id="req-note"></small></h2>
+  <div class="card" style="padding: 6px 10px; overflow-x: auto"><table id="requests"></table></div>
+
+  <div class="foot">
+    <span>API：<a href="/v1/stats">/v1/stats</a> · <a href="/v1/upstreams">/v1/upstreams</a> · <a href="/v1/magpie/quotas">/v1/magpie/quotas</a> · <a href="/v1/catalog">/v1/catalog</a> · <a href="/healthz">/healthz</a></span>
+    <span>账本按 provider 分开计单位，总量 credits 只含 WorkBuddy。</span>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id)
+const state = { window: '30d', timer: null, last: null }
+
+const fmtInt = (n) => (Number.isFinite(Number(n)) ? Number(n).toLocaleString('en-US') : '—')
+const fmtTok = (n) => {
+  const v = Number(n) || 0
+  if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B'
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M'
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k'
+  return String(v)
+}
+const fmtCredit = (n) => {
+  const v = Number(n) || 0
+  if (!v) return '0'
+  return v < 0.001 ? v.toFixed(6) : v < 1 ? v.toFixed(4) : v.toFixed(2)
+}
+const fmtUnit = (n, unit) => (unit === 'usd' ? '$' + fmtCredit(n) : unit === 'credits' ? fmtCredit(n) + ' cr' : fmtCredit(n))
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const fmtTime = (iso) => {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  return isNaN(d) ? String(iso) : d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+const cls = (name) => (name === 'workbuddy' ? 'wb' : name === 'qoder' ? 'qoder' : name === 'magpie' ? 'magpie' : '')
+const toast = (msg) => {
+  const t = $('toast')
+  t.textContent = msg
+  t.classList.add('show')
+  clearTimeout(t._h)
+  t._h = setTimeout(() => t.classList.remove('show'), 2400)
+}
+async function getJson(path) {
+  const res = await fetch(path, { cache: 'no-store' })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok && body && body.ok === undefined) throw new Error('HTTP ' + res.status)
+  return body
+}
+
+function renderHealth(h, up) {
+  const dot = $('health-dot'), text = $('health-text')
+  const ok = h && h.ok
+  dot.className = 'dot ' + (ok ? 'ok' : 'bad')
+  const ups = (up && up.upstreams) || (h && h.upstreams) || []
+  const live = ups.filter((u) => u.enabled && u.ok).length
+  text.textContent = ok ? `在线 · ${(h.providers || []).length} 个引擎 · ${h.models || 0} 个模型` : '未连接'
+  $('genat').textContent = ok ? '更新于 ' + fmtTime(h.generatedAt || new Date().toISOString()) : '—'
+}
+
+function renderKpis(stats) {
+  const t = stats.totals || {}
+  const prov = stats.byProvider || {}
+  const q = prov.qoder || {}
+  const wb = prov.workbuddy || {}
+  const cacheRate = t.promptTokens ? (100 * (t.cachedTokens || 0)) / t.promptTokens : 0
+  const avgDur = state.recentAvg
+  const kpis = [
+    ['请求数', fmtInt(t.requests), stats.errors ? fmtInt(t.errors) + ' 次失败' : '全部成功'],
+    ['WorkBuddy 积分', fmtCredit(wb.credits), wb.requests ? fmtInt(wb.requests) + ' 次请求' : '无请求'],
+    ['Qoder 积分', fmtCredit(q.credits), q.requests ? fmtInt(q.requests) + ' 次请求' : '无请求'],
+    ['总 tokens', fmtTok(t.totalTokens), '提示 ' + fmtTok(t.promptTokens) + ' · 补全 ' + fmtTok(t.completionTokens)],
+    ['缓存命中', cacheRate.toFixed(1) + '%', fmtTok(t.cachedTokens) + ' 缓存 tokens'],
+    ['平均耗时', avgDur ? Math.round(avgDur) + ' ms' : '—', '最近请求均值'],
+  ]
+  $('kpis').innerHTML = kpis.map(([label, value, hint]) => `
+    <div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div><div class="hint">${esc(hint)}</div></div>`).join('')
+}
+
+function renderTrend(stats) {
+  const days = Array.isArray(stats.byDay) ? stats.byDay : []
+  const note = $('trend-note')
+  if (!days.length) {
+    $('trend').innerHTML = '<div class="empty">这个窗口还没有请求</div>'
+    note.textContent = ''
+    return
+  }
+  const W = 760, H = 220, padL = 34, padR = 34, padT = 24, padB = 26
+  const n = days.length
+  const maxReq = Math.max(1, ...days.map((d) => d.requests || 0))
+  const credits = days.map((d) => Number(d.credits) || 0)
+  const maxCr = Math.max(0.000001, ...credits)
+  const bw = Math.max(2, (W - padL - padR) / n - 3)
+  const x = (i) => padL + ((W - padL - padR) * (i + 0.5)) / n
+  const yReq = (v) => H - padB - ((H - padT - padB) * v) / maxReq
+  const yCr = (v) => H - padB - ((H - padT - padB) * v) / maxCr
+  const bars = days.map((d, i) => `<rect x="${x(i) - bw / 2}" y="${yReq(d.requests || 0)}" width="${bw}" height="${H - padB - yReq(d.requests || 0)}" rx="2" fill="#2b4a78"><title>${esc(d.date)} · ${fmtInt(d.requests)} 次</title></rect>`).join('')
+  const pts = days.map((d, i) => `${x(i)},${yCr(Number(d.credits) || 0)}`).join(' ')
+  const line = `<polyline points="${pts}" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-linejoin="round" />` +
+    days.map((d, i) => `<circle cx="${x(i)}" cy="${yCr(Number(d.credits) || 0)}" r="2" fill="#a78bfa"><title>${esc(d.date)} · ${fmtCredit(d.credits)} cr</title></circle>`).join('')
+  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+    const y = yReq(f * maxReq)
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1d232c" /><text x="${padL - 6}" y="${y + 3}" text-anchor="end">${Math.round(f * maxReq)}</text><text x="${W - padR + 6}" y="${y + 3}" text-anchor="start" fill="#5b6472">${fmtCredit(f * maxCr)}</text>`
+  }).join('')
+  const labels = [0, Math.floor((n - 1) / 2), n - 1].filter((v, i, a) => a.indexOf(v) === i && v >= 0).map((i) => `<text x="${x(i)}" y="${H - 6}" text-anchor="middle">${esc(days[i].date.slice(5))}</text>`).join('')
+  $('trend').innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="每日请求与积分">
+    ${grid}${bars}${line}${labels}
+    <text x="${padL - 6}" y="10" text-anchor="end" fill="#6ea8fe">次</text>
+    <text x="${W - padR + 6}" y="10" text-anchor="start" fill="#a78bfa">cr</text>
+  </svg>`
+  note.textContent = `${days.length} 天 · 最高 ${fmtInt(maxReq)} 次/天 · 积分峰值 ${fmtCredit(maxCr)}`
+}
+
+function renderProviders(stats, up) {
+  const prov = stats.byProvider || {}
+  const health = {}
+  for (const u of (up && up.upstreams) || []) health[u.name] = u
+  health.workbuddy = { ok: true, enabled: true, models: (stats.catalog && stats.catalog.models) || 0, baseUrl: 'workbuddy 直连' }
+  const rows = Object.entries(prov).sort((a, b) => (b[1].requests || 0) - (a[1].requests || 0))
+  const totalReq = rows.reduce((n, [, p]) => n + (p.requests || 0), 0) || 1
+  const head = `<thead><tr><th>引擎</th><th class="num">请求</th><th class="num">积分</th><th>份额</th><th class="num">tokens</th><th>状态</th></tr></thead>`
+  const body = rows.map(([name, p]) => {
+    const hlt = health[name] || {}
+    const share = (100 * (p.requests || 0)) / totalReq
+    const unit = p.unit || (name === 'workbuddy' ? 'credits' : '')
+    const st = !hlt.enabled ? '<span class="tag">未启用</span>' : hlt.ok === false ? '<span class="tag err">离线</span>' : hlt.models ? `<span class="tag">${hlt.models} 模型</span>` : '<span class="tag">在线</span>'
+    return `<tr><td><span class="tag ${cls(name)}">${esc(name)}</span></td><td class="num">${fmtInt(p.requests)}</td><td class="num">${esc(fmtUnit(p.credits, unit))}</td>
+      <td><div class="bar"><i style="width:${share.toFixed(1)}%;background:${name === 'qoder' ? 'var(--qoder)' : name === 'magpie' ? 'var(--magpie)' : 'var(--wb)'}"></i></div><span style="color:var(--dim)">${share.toFixed(1)}%</span></td>
+      <td class="num">${fmtTok(p.totalTokens)}</td><td>${st}</td></tr>`
+  }).join('') || '<tr><td class="empty">窗口内没有请求</td></tr>'
+  $('providers').innerHTML = head + '<tbody>' + body + '</tbody>'
+}
+
+function renderModels(stats) {
+  const rows = (stats.byModel || []).slice(0, 9)
+  if (!rows.length) { $('models').innerHTML = '<tbody><tr><td class="empty">窗口内没有请求</td></tr></tbody>'; return }
+  const maxReq = Math.max(1, ...rows.map((r) => r.requests || 0))
+  const head = '<thead><tr><th>模型</th><th class="num">请求</th><th class="num">积分</th><th>占请求</th></tr></thead>'
+  const body = rows.map((r) => {
+    const name = String(r.model || '')
+    const provider = name.includes('/') ? name.split('/')[0] : 'workbuddy'
+    const w = (100 * (r.requests || 0)) / maxReq
+    return `<tr><td><span class="tag ${cls(provider)}">${esc(name)}</span></td><td class="num">${fmtInt(r.requests)}</td><td class="num">${fmtCredit(r.credits)}</td>
+      <td><div class="bar"><i style="width:${w.toFixed(1)}%;background:${provider === 'qoder' ? 'var(--qoder)' : provider === 'magpie' ? 'var(--magpie)' : 'var(--wb)'}"></i></div></td></tr>`
+  }).join('')
+  $('models').innerHTML = head + '<tbody>' + body + '</tbody>'
+}
+
+function renderUpstreams(up, health) {
+  const ups = (up && up.upstreams) || (health && health.upstreams) || []
+  const cards = ups.map((u) => {
+    const ok = u.enabled && u.ok
+    return `<div class="card">
+      <div class="head"><i class="dot ${ok ? 'ok' : u.enabled ? 'bad' : ''}"></i>
+        <b>${esc(u.name)}</b><span class="tag ${cls(u.name)}">${esc(u.prefix || '')}</span>
+        <span style="color:var(--dim);font-size:11px">${u.enabled ? (u.ok ? '在线' : '离线') : '未启用'}</span></div>
+      <div class="meta">${esc(u.baseUrl || '')}${u.error ? ' · <span class="err">' + esc(u.error) + '</span>' : ''}</div>
+      <div class="nums">
+        <div>${u.enabled ? (u.ok ? '✓' : '✗') : '—'}<span>状态</span></div>
+        <div>${u.models || 0}<span>模型</span></div>
+        <div>${u.latencyMs ? u.latencyMs + 'ms' : '—'}<span>延迟</span></div>
+      </div></div>`
+  })
+  cards.unshift(`<div class="card">
+      <div class="head"><i class="dot ok"></i><b>workbuddy</b><span class="tag wb">直连</span><span style="color:var(--dim);font-size:11px">在线</span></div>
+      <div class="meta">WorkBuddy 桌面端 · ${(health && health.models) || 0} 个模型 · ${(health && health.region) === 'global' ? '国际' : '国内'}</div>
+      <div class="nums"><div>${health && health.ok ? '✓' : '✗'}<span>状态</span></div><div>${(health && health.models) || 0}<span>模型</span></div><div>${health && health.expiresAt ? new Date(health.expiresAt).toLocaleDateString('zh-CN') : '—'}<span>凭据到期</span></div></div></div>`)
+  $('upstreams').innerHTML = cards.join('')
+}
+
+function renderQuotas(quotas) {
+  const items = (quotas && quotas.data) || []
+  if (!items.length) { $('quotas').innerHTML = '<div class="card"><div class="empty">还没有订阅快照</div></div>'; return }
+  $('quotas').innerHTML = items.map((q) => {
+    const wins = (q.windows || []).map((w) => {
+      const used = Number(w.used) || 0
+      return `<div style="margin-top:10px">
+        <div style="display:flex;justify-content:space-between;color:var(--muted);font-size:11px"><span>${esc(w.name)}</span><span>${esc(w.display || (used.toFixed(1) + '%'))}</span></div>
+        <div class="bar" style="height:8px;margin-top:4px"><i style="width:${Math.max(2, Math.min(100, used)).toFixed(1)}%;background:${used >= 90 ? 'var(--bad)' : 'var(--wb)'}"></i></div>
+        <div style="color:var(--dim);font-size:11px;margin-top:3px">${w.resetsAt ? '重置于 ' + fmtTime(w.resetsAt) : '重置时间未知'}</div>
+      </div>`
+    }).join('') || '<div class="empty" style="padding:8px 0">上游没有给出计量窗口</div>'
+    const c = q.credits || {}
+    return `<div class="card">
+      <div class="head"><i class="dot ok"></i><b>${esc(q.name || q.provider)}</b><span class="tag wb">${esc(q.kind || 'subscription')}</span>
+        <span style="color:var(--dim);font-size:11px">${esc(q.plan || '')}${q.user ? ' · ' + esc(q.user) : ''}</span></div>
+      ${wins}
+      <div class="nums"><div>${fmtCredit(c.today)}<span>今日积分</span></div><div>${fmtCredit(c.sevenDays)}<span>近 7 天</span></div><div>${fmtCredit(c.total)}<span>累计</span></div></div>
+      <div class="meta">请求：今日 ${fmtInt(c.requests && c.requests.today)} · 7 天 ${fmtInt(c.requests && c.requests.sevenDays)} · 累计 ${fmtInt(c.requests && c.requests.total)}</div>
+    </div>`
+  }).join('')
+}
+
+function renderRequests(list) {  const rows = Array.isArray(list) ? list.slice().reverse() : []
+  const note = $('req-note')
+  note.textContent = rows.length ? `最近 ${rows.length} 条（新→旧）` : ''
+  if (!rows.length) { $('requests').innerHTML = '<tbody><tr><td class="empty">还没有请求</td></tr></tbody>'; return }
+  state.recentAvg = rows.reduce((n, r) => n + (Number(r.durationMs) || 0), 0) / rows.length
+  const head = '<thead><tr><th>时间</th><th>引擎</th><th>模型</th><th class="num">输入</th><th class="num">输出</th><th class="num">积分</th><th class="num">耗时</th><th>状态</th></tr></thead>'
+  const body = rows.map((r) => {
+    const s = Number(r.status) || 200
+    const st = s >= 400 ? `<span class="tag err">${s}</span>` : `<span class="tag">${s}</span>`
+    return `<tr><td>${fmtTime(r.at)}</td><td><span class="tag ${cls(r.provider)}">${esc(r.provider || 'workbuddy')}</span></td>
+      <td>${esc(r.model || '—')}</td><td class="num">${fmtInt(r.promptTokens)}</td><td class="num">${fmtInt(r.completionTokens)}</td>
+      <td class="num">${esc(fmtUnit(r.credit, r.unit))}</td><td class="num">${r.durationMs ? Math.round(r.durationMs) + 'ms' : '—'}</td><td>${st}</td></tr>`
+  }).join('')
+  $('requests').innerHTML = head + '<tbody>' + body + '</tbody>'
+}
+
+async function load() {
+  try {
+    const [stats, up, health, reqs, quotas] = await Promise.all([
+      getJson('/v1/stats?window=' + encodeURIComponent(state.window)),
+      getJson('/v1/upstreams'),
+      getJson('/healthz'),
+      getJson('/v1/magpie/usage/requests?limit=30'),
+      getJson('/v1/magpie/quotas'),
+    ])
+    state.last = { at: Date.now() }
+    renderHealth(health, up)
+    renderRequests(reqs.data)
+    renderKpis(stats)
+    renderTrend(stats)
+    renderProviders(stats, up)
+    renderModels(stats)
+    renderUpstreams(up, health)
+    renderQuotas(quotas)
+  } catch (e) {
+    $('health-dot').className = 'dot bad'
+    $('health-text').textContent = '看板加载失败'
+    toast('加载失败：' + String(e.message || e))
+  }
+}
+
+function schedule() {
+  if (state.timer) clearInterval(state.timer)
+  const sec = Number($('refresh').value) || 0
+  if (sec > 0) state.timer = setInterval(load, sec * 1000)
+}
+
+$('window').addEventListener('change', () => { state.window = $('window').value; load() })
+$('refresh').addEventListener('change', schedule)
+$('reload').addEventListener('click', load)
+load()
+schedule()
+</script>
+</body>
+</html>

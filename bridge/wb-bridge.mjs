@@ -1357,6 +1357,17 @@ const server = createServer(async (req, res) => {
         appVersion: appVersion(),
       })
     }
+    // Self-contained usage dashboard (magpie-style Insights). Served from the bridge
+    // so it shares the origin of every API it reads and needs no build step.
+    if (req.method === 'GET' && (url.pathname === '/dashboard' || url.pathname === '/dashboard/')) {
+      try {
+        const html = fs.readFileSync(path.join(BRIDGE_DIR, 'dashboard.html'))
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        return res.end(html)
+      } catch (e) {
+        return openAIError(res, 500, 'internal', `dashboard unavailable: ${String(e.message ?? e)}`)
+      }
+    }
     if (req.method === 'GET' && url.pathname === '/v1/models') {
       const { wb, gw, models } = await mergedCatalog(url.searchParams.get('refresh') === '1')
       return sendJson(res, 200, {

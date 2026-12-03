@@ -125,7 +125,7 @@ The `headers.Authorization` value is a placeholder: `pi-ai` throws `No API key f
 
 ## Live models, credits and quota
 
-The bundle is not a static provider list any more. Three parts cooperate:
+The bundle is not a static provider list any more. Five parts cooperate:
 
 ### 1. Real-time model list (`GET /v1/catalog` → Host plugin → `llm-pi-ai`)
 
@@ -172,6 +172,26 @@ credits: {...} }] }` — the same envelope Magpie uses, so an existing Magpie qu
 read this bridge unchanged. WorkBuddy reports only the used share of a metering window,
 so that is what `windows[]` carries (`used`, `remaining`, `resetsAt`, `display`), and the
 local ledger is attached under `credits`.
+
+### 4. Usage dashboard (`GET /dashboard`)
+
+`http://127.0.0.1:8791/dashboard` is a single self-contained HTML file (`bridge/dashboard.html`)
+served by the bridge: KPI cards, a daily requests/credits chart, per-upstream and per-model
+breakdowns, upstream health, the Magpie-shaped subscription windows, and the recent request
+log. It reads the same JSON routes the Client uses (`/v1/stats`, `/v1/upstreams`,
+`/v1/magpie/quotas`, `/v1/magpie/usage/requests`), so it works with no build step and no
+extra dependency. It is read-only and lives on the same loopback boundary as the chat route.
+
+### 5. More than WorkBuddy: the upstream registry
+
+`bridge/upstreams.mjs` lets other OpenAI-compatible gateways share this port behind a model
+prefix: `qoder/*` is forwarded to a local `qoder-proxy` (Qoder CN credits, `127.0.0.1:8317`)
+and `magpie/*` to Magpie (`127.0.0.1:3425`) when enabled, while unprefixed ids keep going to
+WorkBuddy. `/v1/models` and `/v1/catalog` merge the rosters (a dead upstream only drops its
+own models, it does not fail the catalog), `/v1/stats` splits the ledger per provider — each
+keeps its own unit (`credits` for WorkBuddy/Qoder, `usd` for Magpie) — and `/v1/upstreams`
+plus `/healthz` report their health. Two caveats: `qoder-proxy` drops function calling, so
+`qoder/*` models are chat-only inside DSH, and its token counts are character estimates.
 
 The composer carries two things:
 
@@ -247,6 +267,8 @@ dsh-local-bridge/
 ├── bridge/                    ← the standalone Node service (run this)
 │   ├── wb-bridge.mjs          ← the server (chat proxy + catalog + credit ledger)
 │   ├── usage-store.mjs        ← per-day credit aggregates, recent ledger, quota state
+│   ├── upstreams.mjs          ← Qoder / Magpie upstream registry + forwarding
+│   ├── dashboard.html         ← self-contained usage dashboard (served at /dashboard)
 │   ├── start-wb-bridge.cmd    ← double-click to run
 │   ├── install-tasks.ps1      ← logon / watchdog / daily tasks
 │   ├── refresh-models.mjs     ← manual write of the bootstrap model list

@@ -26,6 +26,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { renameTool, TOOL_RENAME } from './tool-rename.mjs'
 import { createToolCallGuard, describeGuardFailure } from './tool-stream-guard.mjs'
+import { findMarkupStart, splitTextToolCalls } from './text-tool-calls.mjs'
 import { UsageStore, roundCredit } from './usage-store.mjs'
 import * as gateways from './upstreams.mjs'
 
@@ -1133,6 +1134,30 @@ async function chat(req, res) {
     const guard = createToolCallGuard()
     let lastUsage = null
     let upstreamModel = null
+    // ----- tool calls written as prose (see text-tool-calls.mjs) -----
+    // Content deltas are forwarded as they arrive, except that (a) the last few dozen
+    // characters are held back, and (b) once the content turns out to be tool markup the
+    // rest is swallowed. The finish chunk and [DONE] are held until the end, because the
+    // frame has to say `tool_calls` if the markup is going to become one.
+    const shape = { id: null, model: null, created: Math.floor(Date.now() / 1000) }
+    const HOLD_CHARS = 48
+    let contentAll = ''
+    let contentSent = 0
+    let markupAt = -1
+    let heldFinish = null
+    let sawDone = false
+    const synth = (delta, finishReason = null) => res.write(`data: ${JSON.stringify({
+      id: shape.id ?? `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      object: 'chat.completion.chunk',
+      created: shape.created,
+      model: shape.model ?? 'unknown',
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+    })}\n\n`)
+    const emitText = (s) => { if (s) { synth({ content: s }); contentSent += s.length } }
+    const flushSafe = () => {
+      const limit = contentAll.length - HOLD_CHARS
+      if (limit > contentSent) emitText(contentAll.slice(contentSent, limit))
+    }
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -1145,7 +1170,7 @@ async function chat(req, res) {
           if (line.startsWith(':') || line.trim() === '') { res.write(line.endsWith('\r') ? line : line + '\n'); continue }
           if (!line.startsWith('data:')) { res.write(line + '\n'); continue }
           const payload = line.slice(5).trim()
-          if (payload === '[DONE]') { res.write('data: [DONE]\n\n'); continue }
+          if (payload === '[DONE]') { sawDone = true; continue }
           let chunk
           try { chunk = JSON.parse(payload) } catch { res.write(line + '\n'); continue }
           if (typeof chunk.code === 'number' && chunk.code !== 0 && !chunk.choices) {
@@ -1157,7 +1182,22 @@ async function chat(req, res) {
           if (!chunk.object) chunk.object = 'chat.completion.chunk'
           const observed = usageOf(chunk)
           if (observed) lastUsage = observed
-          if (typeof chunk.model === 'string' && chunk.model) upstreamModel = chunk.model
+          if (typeof chunk.model === 'string' && chunk.model) { upstreamModel = chunk.model; shape.model = chunk.model }
+          if (typeof chunk.id === 'string' && chunk.id && !shape.id) shape.id = chunk.id
+          const choice = chunk.choices && chunk.choices[0]
+          const piece = choice && choice.delta ? choice.delta.content : undefined
+          if (typeof piece === 'string' && piece !== '') {
+            contentAll += piece
+            if (markupAt < 0) markupAt = findMarkupStart(contentAll)
+            if (markupAt < 0) flushSafe()
+            delete choice.delta.content
+            const rest = Object.keys(choice.delta).length > 0
+            if (!rest && !choice.finish_reason) continue
+          }
+          if (choice && typeof choice.finish_reason === 'string' && choice.finish_reason) {
+            heldFinish = chunk
+            continue
+          }
           res.write(`data: ${JSON.stringify(chunk)}\n\n`)
         }
       }
@@ -1166,12 +1206,33 @@ async function chat(req, res) {
     } finally {
       if (buffer.trim()) res.write(buffer)
       const verdict = guard.inspect()
+      const tail = markupAt >= 0 ? contentAll.slice(markupAt) : ''
+      const lifted = verdict.calls === 0 && tail ? splitTextToolCalls(tail) : { before: '', calls: [] }
       if (verdict.failed) {
         log(`  tool-call stream unusable: ${JSON.stringify({ calls: verdict.calls, finish: verdict.finishReason, broken: verdict.broken })}`)
         res.write(`data: ${JSON.stringify({ error: { message: describeGuardFailure(verdict), type: 'tool_args_incomplete' } })}\n\n`)
+      } else if (lifted.calls.length > 0) {
+        // The model wrote the call into `content`; hand DSH a real one instead of a
+        // message that reads like markup and runs nothing.
+        emitText(contentAll.slice(contentSent, markupAt))
+        const calls = lifted.calls.map((c, i) => ({
+          index: i,
+          id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+          type: 'function',
+          function: { name: restoreToolName(c.name, reverseMap), arguments: c.arguments },
+        }))
+        synth({ tool_calls: calls })
+        synth({}, 'tool_calls')
+        log(`  lifted ${calls.length} text tool call(s) out of content: ${calls.map((c) => c.function.name).join(', ')}`)
       } else if (verdict.calls > 0) {
         log(`  tool-call stream ok: ${verdict.calls} call(s), arguments parsed`)
+        emitText(contentAll.slice(contentSent))
+        if (heldFinish) res.write(`data: ${JSON.stringify(heldFinish)}\n\n`)
+      } else {
+        emitText(contentAll.slice(contentSent))
+        if (heldFinish) res.write(`data: ${JSON.stringify(heldFinish)}\n\n`)
       }
+      if (sawDone) res.write('data: [DONE]\n\n')
       res.end()
       recordUsage({ requested, upstreamModel, usage: lastUsage, started, status: 200, stream: true })
     }
@@ -1189,6 +1250,9 @@ async function chat(req, res) {
   let reasoning = ''
   let finish = null
   let usageRaw = null
+  // Native tool calls used to be dropped here entirely; a non-stream client (or a probe)
+  // got `finish_reason: tool_calls` with an empty array. Accumulate them per index.
+  const calls = new Map()
   for (;;) {
     const { value, done } = await reader.read()
     if (done) break
@@ -1208,16 +1272,62 @@ async function chat(req, res) {
       if (!choice) continue
       if (choice.delta?.content) content += choice.delta.content
       if (choice.delta?.reasoning_content) reasoning += choice.delta.reasoning_content
+      if (Array.isArray(choice.delta?.tool_calls)) {
+        for (const d of choice.delta.tool_calls) {
+          const index = d.index ?? 0
+          const slot = calls.get(index) ?? { id: null, name: '', arguments: '' }
+          if (d.id) slot.id = d.id
+          if (typeof d.function?.name === 'string') slot.name += d.function.name
+          if (typeof d.function?.arguments === 'string') slot.arguments += d.function.arguments
+          calls.set(index, slot)
+        }
+      }
       if (choice.finish_reason) finish = choice.finish_reason
     }
   }
   recordUsage({ requested, upstreamModel: model, usage: usageOf({ usage: usageRaw }), started, status: 200, stream: false })
+  const newId = () => `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`
+  let outCalls = [...calls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .filter(([, c]) => c.name)
+    .map(([, c], i) => ({
+      index: i,
+      id: c.id ?? newId(),
+      type: 'function',
+      function: { name: restoreToolName(c.name, reverseMap), arguments: c.arguments || '{}' },
+    }))
+  let outContent = content
+  let outFinish = finish ?? 'stop'
+  if (outCalls.length === 0) {
+    // Same text-protocol rescue as the streaming branch (text-tool-calls.mjs).
+    const lifted = splitTextToolCalls(content)
+    if (lifted.calls.length > 0) {
+      outContent = lifted.before
+      outCalls = lifted.calls.map((c, i) => ({
+        index: i,
+        id: newId(),
+        type: 'function',
+        function: { name: restoreToolName(c.name, reverseMap), arguments: c.arguments },
+      }))
+      outFinish = 'tool_calls'
+      log(`  lifted ${outCalls.length} text tool call(s) out of content (non-stream): ${outCalls.map((c) => c.function.name).join(', ')}`)
+    }
+  }
   return sendJson(res, 200, {
     id,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model,
-    choices: [{ index: 0, message: { role: 'assistant', content, ...(reasoning ? { reasoning_content: reasoning } : {}) }, finish_reason: finish ?? 'stop' }],
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: outContent,
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+        ...(outCalls.length > 0 ? { tool_calls: outCalls } : {}),
+      },
+      finish_reason: outFinish,
+    }],
     usage: usageRaw ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   })
 }
@@ -1289,6 +1399,27 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
     const guard = createToolCallGuard()
     let lastUsage = null
     let upstreamModel = route.model
+    // Same text-protocol rescue as the wb path: a hold-back window on content, and the
+    // finish frame / [DONE] deferred until we know whether the text was a tool call.
+    const shape = { id: null, model: route.model, created: Math.floor(Date.now() / 1000) }
+    const HOLD_CHARS = 48
+    let contentAll = ''
+    let contentSent = 0
+    let markupAt = -1
+    let heldFinish = null
+    let sawDone = false
+    const synth = (delta, finishReason = null) => res.write(`data: ${JSON.stringify({
+      id: shape.id ?? `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      object: 'chat.completion.chunk',
+      created: shape.created,
+      model: shape.model ?? 'unknown',
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+    })}\n\n`)
+    const emitText = (s) => { if (s) { synth({ content: s }); contentSent += s.length } }
+    const flushSafe = () => {
+      const limit = contentAll.length - HOLD_CHARS
+      if (limit > contentSent) emitText(contentAll.slice(contentSent, limit))
+    }
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -1298,18 +1429,28 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
         while ((nl = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, nl).replace(/\r$/, '')
           buffer = buffer.slice(nl + 1)
-          if (line.startsWith('data:')) {
-            const payload = line.slice(5).trim()
-            if (payload && payload !== '[DONE]') {
-              try {
-                const chunk = JSON.parse(payload)
-                guard.observe(chunk)
-                if (chunk.usage) lastUsage = gatewayUsage(chunk.usage)
-                if (typeof chunk.model === 'string' && chunk.model) upstreamModel = chunk.model
-              } catch { /* not JSON — forward it anyway */ }
-            }
+          if (!line.startsWith('data:')) { res.write(line + '\n'); continue }
+          const payload = line.slice(5).trim()
+          if (payload === '[DONE]') { sawDone = true; continue }
+          if (!payload) continue
+          let chunk = null
+          try { chunk = JSON.parse(payload) } catch { /* not JSON — forward it anyway */ }
+          if (!chunk) { res.write(line + '\n'); continue }
+          guard.observe(chunk)
+          if (chunk.usage) lastUsage = gatewayUsage(chunk.usage)
+          if (typeof chunk.model === 'string' && chunk.model) { upstreamModel = chunk.model; shape.model = chunk.model }
+          if (typeof chunk.id === 'string' && chunk.id && !shape.id) shape.id = chunk.id
+          const choice = chunk.choices && chunk.choices[0]
+          const piece = choice && choice.delta ? choice.delta.content : undefined
+          if (typeof piece === 'string' && piece !== '') {
+            contentAll += piece
+            if (markupAt < 0) markupAt = findMarkupStart(contentAll)
+            if (markupAt < 0) flushSafe()
+            delete choice.delta.content
+            if (Object.keys(choice.delta).length === 0 && !choice.finish_reason) continue
           }
-          res.write(line + '\n')
+          if (choice && choice.finish_reason) { heldFinish = chunk; continue }
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`)
         }
       }
     } catch (e) {
@@ -1317,10 +1458,27 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
     } finally {
       if (buffer.trim()) res.write(buffer)
       const verdict = guard.inspect()
+      const tail = markupAt >= 0 ? contentAll.slice(markupAt) : ''
+      const lifted = verdict.calls === 0 && tail ? splitTextToolCalls(tail) : { before: '', calls: [] }
       if (verdict.failed) {
         log(`  gateway ${route.provider} tool-call stream unusable: ${JSON.stringify({ calls: verdict.calls, finish: verdict.finishReason, broken: verdict.broken })}`)
         res.write(`data: ${JSON.stringify({ error: { message: describeGuardFailure(verdict), type: 'tool_args_incomplete' } })}\n\n`)
+      } else if (lifted.calls.length > 0) {
+        emitText(contentAll.slice(contentSent, markupAt))
+        const calls = lifted.calls.map((c, i) => ({
+          index: i,
+          id: `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+          type: 'function',
+          function: { name: c.name, arguments: c.arguments },
+        }))
+        synth({ tool_calls: calls })
+        synth({}, 'tool_calls')
+        log(`  gateway ${route.provider} lifted ${calls.length} text tool call(s): ${calls.map((c) => c.function.name).join(', ')}`)
+      } else {
+        emitText(contentAll.slice(contentSent))
+        if (heldFinish) res.write(`data: ${JSON.stringify(heldFinish)}\n\n`)
       }
+      if (sawDone) res.write('data: [DONE]\n\n')
       res.end()
       rec({ upstreamModel, usage: lastUsage, status: 200 })
     }

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-local-bridge",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "private": true,
   "type": "module",
   "description": "DSH bundle for the local WorkBuddy bridge: live model sync, credit/quota accounting and a composer usage badge.",

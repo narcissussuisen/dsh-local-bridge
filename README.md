@@ -304,6 +304,26 @@ The upstream endpoint is an internal, interactive-use API, not a public OpenAI A
 - **Explicit context windows** — every `models[]` entry declares `contextWindow`, or `pi-ai` rejects long sessions locally before sending.
 - **Self-healing** — exponential-backoff retry on 429/5xx, 11128 downgrade variants, archived failed request bodies, a 5-minute watchdog, and a daily self-check with real upstream probes and drift detection.
 
+### Tool calls that arrive as prose
+
+An upstream that answers a tool-bearing request with the call written into `content`
+(`<pws><invoke name="pwsh"> <parameter name="command">…</parameter></invoke>`, finish
+reason `stop`) does not fail loudly: DSH renders the markup as an assistant message, the
+turn "completes", no tool runs, and the credits are already spent. `bridge/text-tool-calls.mjs`
+lifts that shape out of the content and hands DSH a real `tool_calls` delta plus
+`finish_reason: "tool_calls"`.
+
+The hold-back window is what makes it invisible: the last ~48 characters of content are
+kept back until the stream ends, so the markup never reaches the client as text. The
+finish frame and `[DONE]` are deferred for the same reason — the frame has to say
+`tool_calls` if the text turned out to be one. Both the WorkBuddy and the gateway path do
+this. A turn that is plain prose still streams normally and still ends with `stop`.
+
+Two shapes are deliberately **not** converted, because a false positive would run a tool
+nobody asked for: markup that does not start its own line (an explanation *about* the
+syntax, e.g. "代码里用了 `<invoke name="x">`"), and a name that is not a plausible tool id.
+`bridge/test-text-tool-calls.mjs` pins both.
+
 ---
 
 ## Security boundary and known risks

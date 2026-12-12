@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { renameTool, TOOL_RENAME } from './tool-rename.mjs'
+import { createToolCallGuard, describeGuardFailure } from './tool-stream-guard.mjs'
 import { UsageStore, roundCredit } from './usage-store.mjs'
 import * as gateways from './upstreams.mjs'
 
@@ -907,7 +908,14 @@ function bodyVariants(prepared) {
     out.sort((a, b) => (a.name === 'system-as-user' ? -1 : b.name === 'system-as-user' ? 1 : 0))
   }
 
-  if (o.tools || o.tool_choice) {
+  // A request that declared tools must never lose them silently. With tools removed the
+  // model can only answer in prose, so a turn that needed a tool comes back looking like
+  // "<invoke ...>" text written by a model that cannot call tools: the task does nothing,
+  // the caller sees a "completed" turn, and the credits are already spent. The only
+  // allowed shapes here keep every tool and every tool_choice. Dropping the tool set is a
+  // last resort a human may still opt into for a specific machine.
+  const allowToolDropping = process.env.WB_BRIDGE_ALLOW_NO_TOOLS === '1'
+  if ((o.tools || o.tool_choice) && allowToolDropping) {
     const v = clone(); delete v.tools; delete v.tool_choice
     out.push({ name: 'no-tools', body: JSON.stringify(v) })
   }
@@ -917,7 +925,7 @@ function bodyVariants(prepared) {
     const head = v.messages[0] && v.messages[0].role === 'system' ? [v.messages[0]] : []
     v.messages = [...head, ...v.messages.slice(-40)]
     out.push({ name: 'trim-last-40', body: JSON.stringify(v) })
-    if (v.tools) {
+    if (v.tools && allowToolDropping) {
       const v2 = clone()
       const h2 = v2.messages[0] && v2.messages[0].role === 'system' ? [v2.messages[0]] : []
       v2.messages = [...h2, ...v2.messages.slice(-40)]
@@ -1120,6 +1128,9 @@ async function chat(req, res) {
     // finds the real tool. The upstream sends the whole name in the first delta for an
     // index, but we accumulate per index anyway so a future split start still works.
     const nameSeen = new Map()   // index -> renamed name accumulated so far
+    // Same stream, different integrity question: did every tool call finish? See
+    // tool-stream-guard.mjs — a half-written argument string must not reach DSH.
+    const guard = createToolCallGuard()
     let lastUsage = null
     let upstreamModel = null
     try {
@@ -1142,6 +1153,7 @@ async function chat(req, res) {
             continue
           }
           restoreToolNames(chunk, nameSeen, reverseMap)
+          guard.observe(chunk)
           if (!chunk.object) chunk.object = 'chat.completion.chunk'
           const observed = usageOf(chunk)
           if (observed) lastUsage = observed
@@ -1153,6 +1165,13 @@ async function chat(req, res) {
       res.write(`data: ${JSON.stringify({ error: { message: String(e.message ?? e), type: 'stream_interrupted' } })}\n\n`)
     } finally {
       if (buffer.trim()) res.write(buffer)
+      const verdict = guard.inspect()
+      if (verdict.failed) {
+        log(`  tool-call stream unusable: ${JSON.stringify({ calls: verdict.calls, finish: verdict.finishReason, broken: verdict.broken })}`)
+        res.write(`data: ${JSON.stringify({ error: { message: describeGuardFailure(verdict), type: 'tool_args_incomplete' } })}\n\n`)
+      } else if (verdict.calls > 0) {
+        log(`  tool-call stream ok: ${verdict.calls} call(s), arguments parsed`)
+      }
       res.end()
       recordUsage({ requested, upstreamModel, usage: lastUsage, started, status: 200, stream: true })
     }
@@ -1267,6 +1286,7 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
     const reader = r.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
+    const guard = createToolCallGuard()
     let lastUsage = null
     let upstreamModel = route.model
     try {
@@ -1283,6 +1303,7 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
             if (payload && payload !== '[DONE]') {
               try {
                 const chunk = JSON.parse(payload)
+                guard.observe(chunk)
                 if (chunk.usage) lastUsage = gatewayUsage(chunk.usage)
                 if (typeof chunk.model === 'string' && chunk.model) upstreamModel = chunk.model
               } catch { /* not JSON — forward it anyway */ }
@@ -1295,6 +1316,11 @@ async function chatGateway(req, res, route, raw, requested, wantsStream, started
       res.write(`data: ${JSON.stringify({ error: { message: String(e?.message ?? e), type: 'stream_interrupted' } })}\n\n`)
     } finally {
       if (buffer.trim()) res.write(buffer)
+      const verdict = guard.inspect()
+      if (verdict.failed) {
+        log(`  gateway ${route.provider} tool-call stream unusable: ${JSON.stringify({ calls: verdict.calls, finish: verdict.finishReason, broken: verdict.broken })}`)
+        res.write(`data: ${JSON.stringify({ error: { message: describeGuardFailure(verdict), type: 'tool_args_incomplete' } })}\n\n`)
+      }
       res.end()
       rec({ upstreamModel, usage: lastUsage, status: 200 })
     }

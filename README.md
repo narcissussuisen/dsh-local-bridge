@@ -48,7 +48,7 @@ Prerequisites: Windows, **Node.js 22.19+**, **DeepSeek Harness** installed, and 
 
 ```powershell
 # 1. Get the code
-git clone https://github.com/narcissussecond/dsh-local-bridge.git
+git clone https://github.com/narcissussuisen/dsh-local-bridge.git
 cd dsh-local-bridge
 
 # 2. Start the bridge (keep the window open / minimized)
@@ -129,11 +129,11 @@ If you run DSH on more than one machine, **install from GitHub rather than a loc
 
 ```powershell
 # in the DSH Plugin Manager (or plugin_manager tool)
-install_bundle  target: github:narcissussecond/dsh-local-bridge#path:/bundle
+install_bundle  target: github:narcissussuisen/dsh-local-bridge#path:/bundle
 ```
 
 `#path:/bundle` is required: the repo root has no `package.json`, the plugin bundle lives in `bundle/`. The equivalent profile entry is
-`"@local/dsh-local-bridge": "github:narcissussecond/dsh-local-bridge#path:/bundle"`.
+`"@local/dsh-local-bridge": "github:narcissussuisen/dsh-local-bridge#path:/bundle"`.
 
 How DSH decides that an update exists (the plugin market's `checkUpdates`):
 
@@ -145,10 +145,10 @@ How DSH decides that an update exists (the plugin market's `checkUpdates`):
 So a code change alone is invisible. Bump the version with every release:
 
 ```powershell
-node scripts/bump.mjs patch     # 2.1.0 -> 2.1.1   (also: minor | major | x.y.z)
+node scripts/bump.mjs patch     # 2.1.1 -> 2.1.2   (also: minor | major | x.y.z)
 git add bundle/package.json
-git commit -m "bundle: v2.1.1"
-git tag -a v2.1.1 -m "dsh-local-bridge v2.1.1"
+git commit -m "bundle: v2.1.2"
+git tag -a v2.1.2 -m "dsh-local-bridge v2.1.2"
 git push origin main --follow-tags
 ```
 

@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-local-bridge",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "private": true,
   "type": "module",
   "description": "DSH bundle for the local WorkBuddy bridge: live model sync, credit/quota accounting and a composer usage badge.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/narcissussecond/dsh-local-bridge.git",
+    "url": "git+https://github.com/narcissussuisen/dsh-local-bridge.git",
     "directory": "bundle"
   },
   "exports": {

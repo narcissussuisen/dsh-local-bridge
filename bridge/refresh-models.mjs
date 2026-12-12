@@ -185,12 +185,15 @@ function parseEntries(lines) {
 function renderEntry(m, indent) {
   const pad = ' '.repeat(indent)
   const p2 = ' '.repeat(indent + 2)
+  // Entries carried over from a hand-written profile may predate a field. Render what
+  // exists rather than crashing on the first gap: a missing `input` defaults to text.
+  const input = Array.isArray(m.input) && m.input.length ? m.input : ['text']
   const out = []
   out.push(`${pad}- id: ${m.id}`)
-  out.push(`${p2}name: ${JSON.stringify(m.name)}`)
-  out.push(`${p2}contextWindow: ${m.contextWindow}`)
-  out.push(`${p2}maxTokens: ${m.maxTokens}`)
-  out.push(`${p2}input: [ ${m.input.join(', ')} ]`)
+  out.push(`${p2}name: ${JSON.stringify(m.name ?? m.id)}`)
+  out.push(`${p2}contextWindow: ${m.contextWindow ?? 262144}`)
+  out.push(`${p2}maxTokens: ${m.maxTokens ?? 8192}`)
+  out.push(`${p2}input: [ ${input.join(', ')} ]`)
   if (m.reasoningEfforts && Object.keys(m.reasoningEfforts).length) {
     out.push(`${p2}reasoningEfforts:`)
     for (const [k, v] of Object.entries(m.reasoningEfforts)) {

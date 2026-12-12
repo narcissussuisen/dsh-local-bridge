@@ -77,7 +77,7 @@ async function checkHealth() {
 function parseLog() {
   const stats = {
     requests: 0, ok: 0, failed: 0,
-    variants: {}, upstreamErrors: {}, fingerprintHits: 0, learned: 0,
+    variants: {}, upstreamErrors: {}, fingerprintHits: 0, learned: 0, variantFailures: 0, unabsorbed: 0,
     archived: 0, retries: 0, gaveUp: 0,
     slowestMs: 0, largestUnknownTopLevel: [],
     firstLine: null, lastLine: null, lines: 0,
@@ -92,10 +92,18 @@ function parseLog() {
   stats.firstLine = lines[0] ?? null
   stats.lastLine = lines[lines.length - 1] ?? null
 
+  // Track each request as "a 11128 was seen, and did it end in a failure?" so the
+  // fingerprint verdict can be decided by causation rather than by counting lines.
+  let sawFingerprintInRequest = false
+
   for (const line of lines) {
-    if (line.includes('chat: model=')) stats.requests++
+    if (line.includes('chat: model=')) { stats.requests++; sawFingerprintInRequest = false }
+    if (line.includes('11128')) { stats.fingerprintHits++; sawFingerprintInRequest = true }
     if (/chat done:.*status=200/.test(line)) stats.ok++
-    if (/chat done:.*status=(?!200)\d+/.test(line)) stats.failed++
+    if (/chat done:.*status=(?!200)\d+/.test(line)) {
+      stats.failed++
+      if (sawFingerprintInRequest) stats.unabsorbed++
+    }
     if (line.includes('recovered via variant')) {
       const m = /variant "([^"]+)"/.exec(line)
       if (m) stats.variants[m[1]] = (stats.variants[m[1]] || 0) + 1
@@ -103,8 +111,8 @@ function parseLog() {
     if (/variant ".*": upstream \d+/.test(line)) {
       const m = /upstream (\d+)/.exec(line)
       if (m) stats.upstreamErrors[m[1]] = (stats.upstreamErrors[m[1]] || 0) + 1
+      stats.variantFailures++
     }
-    if (line.includes('11128')) stats.fingerprintHits++
     if (line.includes('learned:')) stats.learned++
     if (line.includes('body archived:')) stats.archived++
     if (/attempt \d+: upstream .* — retrying/.test(line)) stats.retries++
@@ -124,23 +132,31 @@ function parseLog() {
 
   // ---- fingerprint drift: THIS is the early warning that matters
   //
-  // Careful with the judgement here. One 11128 per bridge start is EXPECTED, not a
-  // regression: `systemRoleRejected` lives in memory, so after every restart the first
-  // request re-probes the system role, gets refused, and re-learns the fold. The signal
-  // that actually matters is a 11128 that was NOT followed by that learning line —
-  // i.e. a rejection our fallback could not absorb.
+  // Careful with the judgement here. 11128 on the first request after a bridge start is
+  // EXPECTED: `systemRoleRejected` lives in memory, so the bridge re-probes the system
+  // role, gets refused, and re-learns the fold.
+  //
+  // Counting 11128 against `learned` lines does NOT work, and used to raise a false
+  // alarm: two concurrent requests can both hit 11128 while only ONE of them logs
+  // `learned` (the flag flips on the first success), and the log spans restarts whose
+  // lines are not guaranteed to be in wall-clock order. What actually indicates a new
+  // upstream check is a 11128 that no variant could absorb — i.e. it ended in a 502.
+  // Judging this by counting is a trap, and produced two false alarms here:
+  //   - `learned` is logged once, yet several concurrent requests can each hit 11128
+  //   - a 502 caused by an upstream 500/429 has nothing to do with the fingerprint check
+  // The only honest evidence is proximity: a 11128 rejection that is immediately followed
+  // by a failure for the SAME request, i.e. the fold could not save it.
   if (stats.fingerprintHits > 0) {
-    const unabsorbed = stats.fingerprintHits - stats.learned
     const recoveries = stats.variants['system-as-user'] || 0
-    if (unabsorbed > 0) {
+    if (stats.unabsorbed > 0) {
       add('alert', 'fingerprint',
-        `${stats.fingerprintHits} x 11128 but only ${stats.learned} were the expected post-restart probe ` +
-        `(${unabsorbed} unexplained, ${recoveries} recoveries) — the upstream probably added a NEW check. ` +
-        `Read bridge-stdout.log for "failed-body summary" and inspect failed-body-*.json, then extend CONTENT_SCRUBS or bodyVariants().`)
+        `${stats.unabsorbed} request(s) were rejected with 11128 and then failed — ` +
+        `the upstream probably added a NEW check. Read bridge-stdout.log for "failed-body summary" and ` +
+        `inspect failed-body-*.json, then extend CONTENT_SCRUBS or bodyVariants().`)
     } else {
       add('info', 'fingerprint',
-        `${stats.fingerprintHits} x 11128, all of them the expected first-request probe after a bridge start ` +
-        `(${stats.learned} restarts re-learned the fold); ${recoveries} requests served via system-as-user — no action`)
+        `${stats.fingerprintHits} x 11128, all absorbed (${stats.learned} fold${stats.learned === 1 ? '' : 's'} learned, ` +
+        `${recoveries} request(s) served via system-as-user) — normal after a bridge restart`)
     }
   } else if ((stats.variants['system-as-user'] || 0) > 0) {
     add('info', 'fingerprint', `no 11128 today; ${stats.variants['system-as-user']} requests used the learned system-as-user shape`)

@@ -73,6 +73,27 @@ ${entries}
 
 const sandbox = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wbrm-'))
 
+/**
+ * Ask the bridge what upstream currently offers, so the assertions never hard-code a
+ * model name. Upstream renames its roster (hy4free/hy4std became hy4flash-free/hy4flash
+ * within two weeks); a test pinned to one of those names fails for no reason.
+ */
+async function liveIds() {
+  const r = await fetch('http://127.0.0.1:8791/v1/models', { signal: AbortSignal.timeout(30_000) })
+  if (!r.ok) throw new Error(`bridge /v1/models HTTP ${r.status}`)
+  const j = await r.json()
+  return (j.data ?? []).map((m) => m.id).filter(Boolean)
+}
+const CATALOG = await liveIds().catch((e) => {
+  console.log(`  ! cannot read the live catalog (${e?.message ?? e}); skipping refresh tests`)
+  process.exit(0)
+})
+// Two models guaranteed to be "missing from" a deliberately tiny profile.
+const [ABSENT_A, ABSENT_B] = CATALOG.filter((id) => id !== 'deepseek-v4.1-flash').slice(0, 2)
+// A model the profile will declare that upstream does not offer (for --prune).
+const GHOST = '__ghost-model-not-in-upstream__'
+console.log(`live catalog: ${CATALOG.length} models; using "${ABSENT_A}", "${ABSENT_B}" as absent-from-profile`)
+
 // ---- 1. dry run leaves the file byte-identical ----------------------------------------
 {
   console.log('1. dry run writes nothing')
@@ -80,7 +101,7 @@ const sandbox = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wbrm-'))
   const { path: p, text } = makeProfile(dir, ['deepseek-v4.1-flash'])
   const r = await run(p)
   check('exit 0', r.code === 0, `exit=${r.code}`)
-  check('reports the missing model', /hy4free/.test(r.out), '')
+  check('reports a model the profile lacks', r.out.includes(ABSENT_A), ABSENT_A)
   check('file unchanged', fs.readFileSync(p, 'utf8') === text)
   check('says dry run', /dry run/.test(r.out))
 }
@@ -93,8 +114,8 @@ const sandbox = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wbrm-'))
   const r = await run(p, ['--apply'])
   check('exit 0', r.code === 0, `exit=${r.code}`)
   const after = fs.readFileSync(p, 'utf8')
-  check('added hy4free', /\-\s+id:\s*hy4free/.test(after))
-  check('added hy4std', /\-\s+id:\s*hy4std/.test(after))
+  check(`added ${ABSENT_A}`, after.includes(`- id: ${ABSENT_A}`))
+  check(`added ${ABSENT_B}`, after.includes(`- id: ${ABSENT_B}`))
   check('kept deepseek-v4.1-flash', /\-\s+id:\s*deepseek-v4\.1-flash/.test(after))
   check('kept glm-5.3', /\-\s+id:\s*glm-5\.3/.test(after))
 
@@ -106,11 +127,11 @@ const sandbox = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wbrm-'))
   // order: existing models must stay in their original relative order, before the new ones
   const idx = (id) => after.indexOf(`- id: ${id}`)
   check('order preserved: deepseek before glm', idx('deepseek-v4.1-flash') < idx('glm-5.3'))
-  check('new models appended after existing', idx('glm-5.3') < idx('hy4free'))
+  check('new models appended after existing', idx('glm-5.3') < idx(ABSENT_A))
 
   // every model entry must carry the fields pi-ai needs
   const rows = after.split('\n')
-  for (const id of ['hy4free', 'hy4std']) {
+  for (const id of [ABSENT_A, ABSENT_B]) {
     const i = rows.findIndex((l) => l.includes(`- id: ${id}`))
     const block = rows.slice(i, i + 8).join('\n')
     check(`${id} has contextWindow`, /contextWindow: \d+/.test(block))
@@ -137,16 +158,17 @@ const sandbox = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wbrm-'))
 // ---- 5. --prune removes dropped models -----------------------------------------------
 {
   console.log('4. --prune drops models upstream no longer lists')
+  // GHOST is a name upstream never offers, so it is always "declared but gone".
   const dir = sandbox()
-  const { path: p } = makeProfile(dir, ['deepseek-v4.1-flash', 'hy4-preview'])
-  const dry = await run(p, ['--apply'])
-  check('without --prune hy4-preview is kept', /-\s*id:\s*hy4-preview/.test(fs.readFileSync(p, 'utf8')))
+  const { path: p } = makeProfile(dir, ['deepseek-v4.1-flash', GHOST])
+  await run(p, ['--apply'])
+  check('without --prune the unknown model is kept', fs.readFileSync(p, 'utf8').includes(`- id: ${GHOST}`))
 
   const dir2 = sandbox()
-  const { path: p2 } = makeProfile(dir2, ['deepseek-v4.1-flash', 'hy4-preview'])
+  const { path: p2 } = makeProfile(dir2, ['deepseek-v4.1-flash', GHOST])
   const r = await run(p2, ['--prune', '--apply'])
   check('exit 0', r.code === 0, `exit=${r.code}`)
-  check('hy4-preview removed', !/-\s*id:\s*hy4-preview/.test(fs.readFileSync(p2, 'utf8')))
+  check('the unknown model was removed', !fs.readFileSync(p2, 'utf8').includes(`- id: ${GHOST}`))
   check('deepseek still there', /-\s*id:\s*deepseek-v4\.1-flash/.test(fs.readFileSync(p2, 'utf8')))
 }
 

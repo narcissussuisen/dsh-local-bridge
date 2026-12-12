@@ -26,7 +26,7 @@ const check = (label, cond, detail = '') => {
 /** A self-contained bridge dir: real sources, a launcher pinned to our test port. */
 function makeSandbox(port, { launcherWorks = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbwd-'))
-  for (const f of ['watchdog.mjs', 'config.mjs', 'wb-bridge.mjs', 'tool-rename.mjs', 'model-limits.json']) {
+  for (const f of ['watchdog.mjs', 'config.mjs', 'wb-bridge.mjs', 'tool-rename.mjs', 'usage-store.mjs', 'upstreams.mjs', 'model-limits.json']) {
     fs.copyFileSync(path.join(SRC_DIR, f), path.join(dir, f))
   }
   fs.mkdirSync(path.join(dir, 'reports'), { recursive: true })

@@ -186,18 +186,19 @@ const modelsOk = (res) => {
   check('G1 restart re-probes are INFO, not alert', !/"alert:fingerprint"/.test(g1.out), g1.out.match(/"findings":\[[^\]]*\]/)?.[0] ?? '')
   check('G1 still reports the count', /"fingerprintHits":\s*3/.test(g1.out))
 
-  // G2: an 11128 with NO learning line = genuinely new check -> must alert
+  // G2: an 11128 that no variant could absorb = genuinely new check -> must alert.
+  // Realistic shape: the request opens, every variant is refused, then the client is
+  // handed a 502. The 11128 lines belong to THAT request.
   const drifted = mkLog([
     '01:20:58 wb-bridge listening on http://127.0.0.1:59102',
-    '01:27:26   variant "as-prepared": upstream 400 (11128)',
-    '01:27:33   learned: upstream rejects the system role here — folding it into the first user message from now on',
-    '09:10:00   variant "system-as-user": upstream 400 (11128)',
-    '09:10:05   variant "no-tools": upstream 400 (11128)',
     '09:10:10 chat: model=deepseek-v4.1-flash effort=max stream=true msgs=5 auth=present',
-    '09:10:12 chat done: model=deepseek-v4.1-flash in 900ms status=502',
+    '09:10:12   variant "as-prepared": upstream 400 (11128)',
+    '09:10:15   variant "system-as-user": upstream 400 (11128)',
+    '09:10:18   variant "no-tools": upstream 400 (11128)',
+    '09:10:20 chat done: model=deepseek-v4.1-flash in 10000ms status=502',
   ])
   const g2 = await runIn(drifted, 59102)
-  check('G2 unexplained 11128 DOES alert', /"alert:fingerprint"/.test(g2.out), g2.out.match(/"findings":\[[^\]]*\]/)?.[0] ?? '')
+  check('G2 unabsorbed 11128 DOES alert', /"alert:fingerprint"/.test(g2.out), g2.out.match(/"findings":\[[^\]]*\]/)?.[0] ?? '')
 }
 
 // ---- H. model drift must be judged against the DSH profile, not the stale snapshot ---

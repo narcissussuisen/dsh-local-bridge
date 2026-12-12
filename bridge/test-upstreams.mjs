@@ -20,11 +20,11 @@ const upstreams = {
 }
 
 test('resolveModel routes a namespaced id and leaves WorkBuddy ids alone', () => {
-  assert.deepEqual(resolveModel('qoder/Fast', upstreams), { provider: 'qoder', upstream: upstreams.qoder, model: 'Fast' })
-  assert.deepEqual(resolveModel('hy4-preview', upstreams), { provider: 'workbuddy', upstream: null, model: 'hy4-preview' })
+  assert.deepEqual(resolveModel('qoder/Fast', upstreams), { provider: 'qoder', upstream: upstreams.qoder, model: 'Fast', via: 'prefix' })
+  assert.deepEqual(resolveModel('hy4-preview', upstreams), { provider: 'workbuddy', upstream: null, model: 'hy4-preview', via: 'default' })
   // A disabled upstream must not claim its prefix: DSH would otherwise send the id to
   // a WorkBuddy endpoint that has no such model, and the error would look like a bad key.
-  assert.deepEqual(resolveModel('magpie/deepseek-official/x', upstreams), { provider: 'workbuddy', upstream: null, model: 'magpie/deepseek-official/x' })
+  assert.deepEqual(resolveModel('magpie/deepseek-official/x', upstreams), { provider: 'workbuddy', upstream: null, model: 'magpie/deepseek-official/x', via: 'default' })
 })
 
 test('resolveModel strips only the longest matching prefix', () => {

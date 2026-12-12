@@ -133,6 +133,7 @@ export function apply(ctx, config = {}) {
     base: cfg.baseURL,
     lastSyncAt: null,
     lastSyncError: null,
+    lastStale: null,
     lastCatalogHash: null,
     lastModelIds: null,
     synced: 0,
@@ -269,7 +270,15 @@ export function apply(ctx, config = {}) {
         const prevGroup = currentProviders[key] && typeof currentProviders[key] === 'object' ? currentProviders[key] : {}
         const existing = Array.isArray(prevGroup.models) ? prevGroup.models : []
         const byId = new Map(existing.map((m) => [m?.id, m]))
-        const nextModels = (Array.isArray(p.models) ? p.models : []).map((e) => modelEntry(e, byId.get(e.id)))
+        const reported = Array.isArray(p.models) ? p.models : []
+        // An engine that reports zero models is *down*, not empty. Writing `models: []`
+        // made pi-ai reject the whole route ("resolves no models") and dropped every
+        // model of that engine from the picker until the engine came back — a second
+        // engine being offline must not cost the user the one that still works. Keep
+        // the last known list instead; it costs a request that fails at the bridge,
+        // which the badge already reports, and recovers by itself on the next sync.
+        const nextModels = reported.length ? reported.map((e) => modelEntry(e, byId.get(e.id))) : existing
+        const stale = !reported.length && existing.length > 0
         groups.push({
           key,
           displayName: p.displayName || p.id,
@@ -278,12 +287,22 @@ export function apply(ctx, config = {}) {
           headers: providerHeaders(prevGroup, p.header),
           models: nextModels,
           existing,
+          stale,
         })
       }
       state.dshModels = groups.flatMap((g) => g.models.map((m) => `${g.key}/${m.id}`))
       state.lastModelIds = state.dshModels
 
       const changed = groups.some((g) => modelsSignature(g.existing) !== modelsSignature(g.models))
+      const staleGroups = groups.filter((g) => g.stale)
+      if (staleGroups.length) {
+        const stale = staleGroups.map((g) => g.key).join(', ')
+        if (stale !== state.lastStale) log(`model sync: ${stale} reported no models; kept the last known list`)
+        state.lastStale = stale
+      } else if (state.lastStale) {
+        log(`model sync: ${state.lastStale} is reporting models again`)
+        state.lastStale = null
+      }
       if (!changed) {
         state.lastSyncAt = new Date().toISOString()
         state.lastSyncError = null
@@ -389,6 +408,7 @@ export function apply(ctx, config = {}) {
               intervalMs: cfg.syncIntervalMs,
               lastSyncAt: state.lastSyncAt,
               lastSyncError: state.lastSyncError,
+              stale: state.lastStale,
               catalogHash: state.lastCatalogHash,
               modelIds: state.lastModelIds,
               synced: state.synced,
@@ -407,6 +427,7 @@ export function apply(ctx, config = {}) {
             intervalMs: cfg.syncIntervalMs,
             lastSyncAt: state.lastSyncAt,
             lastSyncError: state.lastSyncError,
+            stale: state.lastStale,
             catalogHash: state.lastCatalogHash,
             modelIds: state.lastModelIds,
             synced: state.synced,

@@ -12,6 +12,8 @@
  *   - each group carries its own headers, so the bridge can route by header;
  *   - an identical split is a no-op;
  *   - a provider group whose engine disappeared is pruned;
+ *   - an engine that is offline (zero models) keeps its last known list instead of
+ *     being emptied, because `models: []` makes pi-ai reject the whole route;
  *   - the settings.mutate fallback is used when no config editor exists;
  *   - the routes refuse a cross-site request;
  *   - `syncModels: false` disables writes.
@@ -215,6 +217,58 @@ test('an engine that disappeared from the bridge is pruned from the picker', asy
     assert.equal(edits[0].providers['local-bridge-dead'], undefined)
     assert.ok(edits[0].providers['local-bridge-qoder'])
   })
+})
+
+test('an offline engine keeps its last known model list', async () => {
+  // The bridge lists the engine (its switch is on) but reports zero models, which is
+  // what 8317 being down looked like: /v1/providers answered `qoder: []`. Writing that
+  // through made pi-ai reject `local-bridge-qoder` ("resolves no models") and removed
+  // every Qoder model from the picker.
+  const OFFLINE = {
+    ...PROVIDERS,
+    providers: [PROVIDERS.providers[0], { ...PROVIDERS.providers[1], models: [] }],
+  }
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(req.url.startsWith('/v1/providers') ? OFFLINE : {}))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    let writes = 0
+    const editor = {
+      entries: () => [{
+        options: {
+          id: 'llm-pi-ai',
+          config: currentConfig({
+            wb: WbModels,
+            extra: {
+              'local-bridge-qoder': {
+                displayName: 'Qoder',
+                api: 'openai-completions',
+                baseURL: base + '/v1',
+                headers: { Authorization: 'Bearer local-gateway-placeholder', 'x-bridge-upstream': 'qoder' },
+                models: QoderModels,
+              },
+            },
+          }),
+        },
+      }],
+      edit: async () => { writes++ },
+    }
+    const { ctx, routes } = fakeCtx({ editor })
+    apply(ctx, { baseURL: base, syncModels: true })
+    const res = fakeRes()
+    await routes.get('/local-bridge/sync').handler(req('/local-bridge/sync'), res)
+    const body = JSON.parse(res.body)
+    assert.equal(body.ok, true)
+    assert.match(String(body.sync.stale), /local-bridge-qoder/)
+    // The list is unchanged, so nothing is rewritten and the picker keeps its models.
+    assert.equal(writes, 0)
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+  }
 })
 
 test('falls back to settings.mutate when there is no config editor', async () => {

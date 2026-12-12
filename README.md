@@ -123,6 +123,44 @@ The `headers.Authorization` value is a placeholder: `pi-ai` throws `No API key f
 
 ---
 
+## Updating: install from GitHub, then bump the version
+
+If you run DSH on more than one machine, **install from GitHub rather than a local path** — a `link:` install points at one checkout, so the other machine can never see a newer release:
+
+```powershell
+# in the DSH Plugin Manager (or plugin_manager tool)
+install_bundle  target: github:narcissussecond/dsh-local-bridge#path:/bundle
+```
+
+`#path:/bundle` is required: the repo root has no `package.json`, the plugin bundle lives in `bundle/`. The equivalent profile entry is
+`"@local/dsh-local-bridge": "github:narcissussecond/dsh-local-bridge#path:/bundle"`.
+
+How DSH decides that an update exists (the plugin market's `checkUpdates`):
+
+| Signal | Where it is read | Effect |
+|---|---|---|
+| new commit | `git ls-remote` on the repo | `unreleasedCommit` only **if** the version did not change |
+| **`version`** | `https://raw.githubusercontent.com/<repo>/HEAD/bundle/package.json` | **this is what produces a real "update available"** |
+
+So a code change alone is invisible. Bump the version with every release:
+
+```powershell
+node scripts/bump.mjs patch     # 2.1.0 -> 2.1.1   (also: minor | major | x.y.z)
+git add bundle/package.json
+git commit -m "bundle: v2.1.1"
+git tag -a v2.1.1 -m "dsh-local-bridge v2.1.1"
+git push origin main --follow-tags
+```
+
+On the other machine, check for updates in the plugin market and reinstall; a bundle that carries code (this one does) needs one DSH restart to load the new `host.js`, and a page refresh for the client badge.
+
+Two related fields in [`bundle/package.json`](bundle/package.json) matter for this:
+
+- `engines.dsh` — the DSH versions this bundle supports. The market **blocks** an install/upgrade whose `engines.dsh` range excludes the running DSH, and it is consulted *instead of* `peerDependencies`. Keep it as broad as reality allows (`>=0.2.0-rc.2` today) so an upgrade does not get refused for a version you never tested against.
+- `engines.node`, `repository.directory` — `directory` tells the market that `bundle/` is this package inside the monorepo.
+
+---
+
 ## Live models, credits and quota
 
 The bundle is not a static provider list any more. Five parts cooperate:
@@ -258,6 +296,8 @@ Read this before using it on the second computer.
 dsh-local-bridge/
 ├── README.md                  ← this file (plugin + install guide)
 ├── .gitignore
+├── scripts/
+│   └── bump.mjs               ← raise bundle/package.json version for a release
 ├── bundle/                    ← the DSH plugin bundle (install this)
 │   ├── package.json           ← dsh.bundle.patch + dsh.client manifest
 │   ├── cordis.patch.yml       ← provider bootstrap + Host plugin row

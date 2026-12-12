@@ -20,6 +20,10 @@ failed-body-*.json
 .last-task-state.json
 .watchdog-state.json
 
+# Ad-hoc backups taken before a hand edit. Local copies of already-published code.
+*.bak
+*.bak-*
+
 # Vendored extraction of the `yaml` package, used only to validate the DSH profile on
 # the author's machine. It is third-party code and does not belong here: install `yaml`
 # yourself if you need it (see README, "校验 profile").

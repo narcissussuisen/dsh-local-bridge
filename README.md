@@ -185,6 +185,18 @@ The Client also asks `/local-bridge/sync` on each 60 s refresh, which is what ma
 first sync reliable even in a profile where the plugin was activated inside an HMR
 transaction (a config write is refused there; an HTTP request is not).
 
+The Host half exposes these same-origin routes to the Client (cross-site requests are
+refused; they read loopback only, never write):
+
+| Route | Purpose |
+|---|---|
+| `GET /local-bridge/sync` | Force one model sync now (`?force=1` bypasses the bridge's 60 s catalog cache) |
+| `GET /local-bridge/status` | The route id this bundle owns, bridge base, last sync |
+| `GET /local-bridge/catalog` | Proxies `/v1/catalog` for the badge's per-model quota metadata |
+| `GET /local-bridge/usage?period=` | Proxies `/v1/magpie/usage` for the totals chip |
+| `GET /local-bridge/quotas` | Proxies `/v1/magpie/quotas` for the quota popover |
+| `GET /local-bridge/trace?limit=8` | Proxies `/v1/magpie/usage/requests` — the newest requests with their routing path |
+
 Manual fallbacks still work: `node bridge\refresh-models.mjs --apply` writes the
 bootstrap list in `bundle/cordis.patch.yml`, and `node bridge\probe-models.mjs` dumps the
 raw upstream catalog.
@@ -223,6 +235,14 @@ log. It reads the same JSON routes the Client uses (`/v1/stats`, `/v1/upstreams`
 `/v1/magpie/quotas`, `/v1/magpie/usage/requests`), so it works with no build step and no
 extra dependency. It is read-only and lives on the same loopback boundary as the chat route.
 
+It also answers **which path a request actually took**, which is the question a model
+picker alone cannot: the *current path* panel renders the last request as a hop chain
+(DSH session → `local-bridge:8791` → engine → model) with the routing reason
+(`by header` / `by prefix` / `default`) and that request's tokens, credits, duration and
+status; the *path make-up* panel groups the newest 50 requests by `engine → model` so a
+provider that quietly stopped being used is visible at a glance. Both read the `via` field
+the bridge records on every ledger entry.
+
 ### 5. More than WorkBuddy: the upstream registry
 
 `bridge/upstreams.mjs` lets other OpenAI-compatible gateways share this port behind a model
@@ -233,6 +253,17 @@ own models, it does not fail the catalog), `/v1/stats` splits the ledger per pro
 keeps its own unit (`credits` for WorkBuddy/Qoder, `usd` for Magpie) — and `/v1/upstreams`
 plus `/healthz` report their health. Two caveats: `qoder-proxy` drops function calling, so
 `qoder/*` models are chat-only inside DSH, and its token counts are character estimates.
+
+Prefixes still work, but they are no longer how DSH picks an engine. The request header
+`x-bridge-upstream: <engine>` is authoritative when present, and the bridge rejects an
+unknown or disabled engine with `400 unknown or disabled upstream "<name>"` instead of
+silently falling back to WorkBuddy — a typo in a provider group must not spend money on the
+wrong account. Precedence is header → `prefix/model` → default engine, and every ledger entry
+records which of the three decided (`via`), which is what the dashboard's path face reads.
+`GET /v1/providers` is the split catalog the Host plugin consumes: WorkBuddy keeps its own
+ids, every other engine is listed with the model ids the engine itself answers to plus the
+`header` that selects it, so a provider group never needs a `qoder/` prefix in the id it
+sends upstream.
 
 The composer carries two things:
 

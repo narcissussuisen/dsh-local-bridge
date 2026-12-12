@@ -77,14 +77,33 @@ const AUTH_CANDIDATES = [
 ]
 
 function findWorkBuddyExe() {
+  const root = path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy')
+  // WorkBuddy >= 5.10 ships a launcher stub named WorkBuddy.exe that no longer
+  // honours `-e`; the real Electron binary lives under versions\<version>\.
+  try {
+    const versionsDir = path.join(root, 'versions')
+    const versions = fs
+      .readdirSync(versionsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^\d+\.\d+\.\d+/.test(d.name))
+      .map((d) => d.name)
+      .sort((a, b) => {
+        const pa = a.split('.').map(Number)
+        const pb = b.split('.').map(Number)
+        for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pb[i] - pa[i]
+        return 0
+      })
+    for (const v of versions) {
+      const exe = path.join(versionsDir, v, 'WorkBuddy-app.exe')
+      if (fs.existsSync(exe)) return exe
+    }
+  } catch { /* fall back to the legacy locations below */ }
   const candidates = [
-    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
+    path.join(root, 'WorkBuddy.exe'),
     'F:\\workbuddy\\WorkBuddy.exe',
   ]
   for (const c of candidates) if (c && fs.existsSync(c)) return c
   return 'WorkBuddy.exe'
 }
-
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a)
 
 // ---------------------------------------------------------------- credential

@@ -43,7 +43,23 @@ export const TOOL_RENAME = {
   terminal_list: 'list_shells',
   // ---- UI surfaces ----
   dsh_im_return_file: 'send_file',
-  ask_user_question: 'ask_user',
+  // NOTE: `ask_user_question` is deliberately NOT renamed.
+  //
+  // It looks like a free fingerprint win — `ask_user_question` is ds-bot's name and
+  // `ask_user` is DSH's own tool — but the two are different tools with different
+  // semantics, and ds-bot keys an authorization guard on the exact string:
+  //
+  //   ds-bot/src/host/tools.js
+  //     const BLOCKING_QUESTION_TOOL = 'ask_user_question'
+  //     ctx.tools.guard((exec) => {
+  //       if (!rt.isBotSession(exec.agent?.id)) return undefined
+  //       if (exec.name === BLOCKING_QUESTION_TOOL) return 'Bots cannot use ...'
+  //     })
+  //
+  // Renaming to `ask_user` made that guard unreachable (the Bot-side call arrived under
+  // a name the guard never sees) AND collided with DSH's real `ask_user` tool, so the
+  // reverse mapping could hand DSH a call meant for ds-bot's blocking question.
+  // Keep the name; the fingerprint cost is one generic-looking tool name.
   // ---- ds-bot plugin tools ----
   create_bot: 'add_contact',
   update_bot: 'edit_contact',

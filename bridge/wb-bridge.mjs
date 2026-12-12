@@ -76,29 +76,32 @@ const AUTH_CANDIDATES = [
   path.join(process.env.APPDATA ?? '', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info'),
 ]
 
-function findWorkBuddyExe() {
-  const root = path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy')
-  // WorkBuddy >= 5.10 ships a launcher stub named WorkBuddy.exe that no longer
-  // honours `-e`; the real Electron binary lives under versions\<version>\.
-  try {
-    const versionsDir = path.join(root, 'versions')
-    const versions = fs
-      .readdirSync(versionsDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && /^\d+\.\d+\.\d+/.test(d.name))
-      .map((d) => d.name)
-      .sort((a, b) => {
-        const pa = a.split('.').map(Number)
-        const pb = b.split('.').map(Number)
-        for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pb[i] - pa[i]
-        return 0
-      })
+// The install keeps a small native launcher (WorkBuddy.exe) plus the real Electron app in
+// versions/<ver>/WorkBuddy-app.exe. When the desktop app is already running, the launcher
+// takes its activation handshake path and never evaluates the helper script, so the helper
+// must prefer the app binary itself: with ELECTRON_RUN_AS_NODE=1 that binary runs the script
+// as plain Node (no window, no single-instance lock, app JS never loads).
+function appBinaryCandidates() {
+  const roots = [
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy'),
+    'F:\\workbuddy',
+  ]
+  const out = []
+  for (const root of roots) {
+    let versions = []
+    try { versions = fs.readdirSync(path.join(root, 'versions')).sort().reverse() } catch { continue }
     for (const v of versions) {
-      const exe = path.join(versionsDir, v, 'WorkBuddy-app.exe')
-      if (fs.existsSync(exe)) return exe
+      const exe = path.join(root, 'versions', v, 'WorkBuddy-app.exe')
+      if (fs.existsSync(exe)) out.push(exe)
     }
-  } catch { /* fall back to the legacy locations below */ }
+  }
+  return out
+}
+
+function findWorkBuddyExe() {
   const candidates = [
-    path.join(root, 'WorkBuddy.exe'),
+    ...appBinaryCandidates(),
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
     'F:\\workbuddy\\WorkBuddy.exe',
   ]
   for (const c of candidates) if (c && fs.existsSync(c)) return c
@@ -112,26 +115,54 @@ let cacheKeyId = null
 let credential = null
 let credentialExpiry = 0
 
-function atRestKey() {
-  if (cachedKey) return Promise.resolve(cachedKey)
+function extractKeyPayload(stdout) {
+  // The launcher may print log lines before the JSON object, so accept either a clean
+  // payload or a flat {...} object embedded in other output. Keys are flat strings.
+  const text = String(stdout ?? '')
+  const parse = (s) => { try { return JSON.parse(s) } catch { return null } }
+  let payload = parse(text.trim())
+  if (!payload) {
+    for (const m of text.matchAll(/\{[^{}]*\}/g)) {
+      const p = parse(m[0])
+      if (p && typeof p === 'object') { payload = p; break }
+    }
+  }
+  if (!payload) throw new Error(`no JSON payload in helper output: ${JSON.stringify(text.slice(0, 120))}`)
+  if (payload.version !== 1 || typeof payload.atRestSecretKey !== 'string') throw new Error('unexpected payload')
+  return payload
+}
+
+function runKeyHelper(exe) {
   return new Promise((resolve, reject) => {
     execFile(
-      WB_EXE,
+      exe,
       ['-e', HELPER_SCRIPT],
       { timeout: 90000, maxBuffer: 4 << 20, windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(`key helper failed: ${err.message}${stderr ? ' / ' + String(stderr).slice(0, 200) : ''}`))
-        try {
-          const payload = JSON.parse(String(stdout).trim())
-          if (payload.version !== 1 || typeof payload.atRestSecretKey !== 'string') throw new Error('unexpected payload')
-          cachedKey = createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest()
-          resolve(cachedKey)
-        } catch (e) {
-          reject(new Error(`key helper returned unusable payload: ${e.message}`))
-        }
+        try { resolve(extractKeyPayload(stdout)) } catch (e) { reject(new Error(`unusable payload: ${e.message}`)) }
       },
     )
   })
+}
+
+async function atRestKey() {
+  if (cachedKey) return cachedKey
+  // Try the configured binary first, then any other Electron app build: while the desktop
+  // app is running the native launcher handles our -e call as an activation request and
+  // prints no payload, so the app binary itself is the reliable helper.
+  const exes = [...new Set([WB_EXE, ...appBinaryCandidates()])]
+  const errors = []
+  for (const exe of exes) {
+    try {
+      const payload = await runKeyHelper(exe)
+      cachedKey = createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest()
+      return cachedKey
+    } catch (e) {
+      errors.push(`${path.basename(exe)}: ${e.message}`)
+    }
+  }
+  throw new Error(`key helper returned unusable payload: ${errors.join(' | ')}`)
 }
 
 function buildAad(keyId, suite) {
@@ -671,6 +702,10 @@ function prepareBody(text) {
   normalizeToolChoice(body)
   const renamed = renameRequestTools(body)
   if (renamed) lastRenamedTools = renamed
+  const argsRepair = repairToolArguments(body)
+  if (argsRepair.repaired > 0) {
+    log(`  repaired ${argsRepair.repaired} broken tool_call argument(s)`, JSON.stringify(argsRepair.examples))
+  }
   const scrubbed = scrubFingerprints(body)
   if (scrubbed) lastScrubCount = scrubbed
   return JSON.stringify(body)
@@ -740,6 +775,67 @@ function renameRequestTools(obj) {
     }
   }
   return n
+}
+
+// ------------------------------------------------- repair broken tool_call arguments
+// One historical `function.arguments` that is not a JSON object makes the provider
+// reject the WHOLE request with 400/11133 ("the request parameters were rejected by
+// the model provider"). Because every retry re-sends the same history, a single
+// damaged entry bricks the session for as long as that turn stays in context.
+// Rewriting it in flight is the only way such a session keeps working; the repair is
+// reported per request so a recurrence stays visible instead of silently spreading.
+function tryJsonObject(text) {
+  try {
+    const v = JSON.parse(text)
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null
+  } catch {
+    return null
+  }
+}
+
+/** Best-effort salvage: the widest balanced {...} inside the text that still parses. */
+function salvageArguments(text) {
+  if (typeof text !== 'string') return null
+  const start = text.indexOf('{')
+  if (start < 0) return null
+  const limit = Math.min(text.length, 262144)
+  let tries = 0
+  for (let end = text.lastIndexOf('}', limit); end > start && tries < 16; end = text.lastIndexOf('}', end - 1)) {
+    tries++
+    const candidate = text.slice(start, end + 1)
+    if (candidate.length > 200000) continue
+    if (tryJsonObject(candidate)) return candidate
+  }
+  return null
+}
+
+/** Replace every unparsable/missing tool_call argument with valid JSON. Returns a report. */
+function repairToolArguments(obj) {
+  if (!obj || !Array.isArray(obj.messages)) return { repaired: 0, examples: [] }
+  let repaired = 0
+  const examples = []
+  for (const m of obj.messages) {
+    const calls = m && Array.isArray(m.tool_calls) ? m.tool_calls : []
+    for (const tc of calls) {
+      const fn = tc && tc.function
+      if (!fn) continue
+      const raw = fn.arguments
+      if (typeof raw === 'string' && tryJsonObject(raw)) continue
+      const fixed = typeof raw === 'string' ? salvageArguments(raw) : null
+      fn.arguments = fixed ?? '{}'
+      repaired++
+      if (examples.length < 3) {
+        examples.push({
+          id: tc.id,
+          name: fn.name,
+          kind: raw === null ? 'null' : typeof raw,
+          len: typeof raw === 'string' ? raw.length : 0,
+          salvaged: Boolean(fixed),
+        })
+      }
+    }
+  }
+  return { repaired, examples }
 }
 
 /** Undo the rename on streamed tool-call deltas, buffering per index. */
